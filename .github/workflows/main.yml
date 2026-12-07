@@ -35,6 +35,7 @@ jobs:
                 -framework Combine \
                 -framework Metal \
                 -framework AVFoundation \
+                -framework CoreVideo \
                 -framework Network \
                 HueHeritageScannerApp.swift \
                 ARScannerManager.swift \
@@ -79,7 +80,7 @@ jobs:
       - name: Upload IPAs Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: HueHeritage-IPAs-v3.1
+          name: HueHeritage-IPAs-v3.2
           path: |
             HueHeritageScanner.ipa
             HueHeritageAR.ipa
@@ -87,23 +88,19 @@ jobs:
       - name: Publish Direct Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.1
-          name: "Huế Heritage iOS v3.1 (Tách riêng App Quét LiDAR & App Xem AR 2 Tỷ Lệ)"
+          tag_name: v3.2
+          name: "Huế Heritage iOS v3.2 (Sensor Eye Camera -> PC Ghép Mesh & Point)"
           body: |
-            ## Bản phát hành chính thức v3.1 — Dự án Bảo tồn Di tích Cố đô Huế (Phủ Công chúa Ngọc Sơn)
+            ## Bản phát hành chính thức v3.2 — Kiến trúc Camera Quét iPhone -> Xử lý Ghép 3D trên PC
             
-            Phân tách hoàn toàn thành 2 ứng dụng iOS độc lập:
-            1. **`HueHeritageScanner.ipa` (v3.0)**:
-               - Ứng dụng quét LiDAR dToF + RGB tại hiện trường di tích.
-               - Quét mã QR tự động kết nối TCP `HUE1` cổng 18080 tới laptop Windows.
-               - Tương thích Mobile Hotspot và hiệu chuẩn kích thước thực tế.
+            1. **`HueHeritageScanner.ipa` (v3.2 - Camera Sensor Eye)**:
+               - Điện thoại chỉ đóng vai trò **Camera Quét & Cảm biến LiDAR**: tắt wireframe nặng và bỏ ghép/biến đổi ma trận trên điện thoại.
+               - Gửi trực tiếp từng mảnh lưới thô (`PACKET_ANCHOR_CHUNK=3`) và điểm độ sâu LiDAR (`PACKET_SENSOR_POINTS=4`) qua TCP `HUE1` cổng `18080` bằng hàng đợi `latest-wins`.
+               - Máy tính PC (`lidar_mesh_studio`) tự động thực hiện chuyển hệ tọa độ Z-up, tích lũy Voxel Grid, ghép/hàn đỉnh biên các mảnh và tái tạo Mesh Poisson.
+               - Vẫn giữ nguyên quét mã QR `hue1://`, Mobile Hotspot Windows (`192.168.137.1`) và hiệu chuẩn tỷ lệ thực tế.
             
             2. **`HueHeritageAR.ipa` (v1.0)**:
-               - Ứng dụng Thực tế Tăng cường AR chuyên sâu.
-               - **2 Chế độ Tỷ Lệ Không Gian**:
-                 - *Để bàn (~25cm, 1:10)*: Đặt trên bàn làm việc, xoay 360°, phóng to xem chi tiết mộng.
-                 - *Thực tế (~2.5m, 1:1)*: Đặt trên mặt sàn, bước đi xung quanh (6DOF tracking), đứng dưới dạ vì kèo ngắm kích thước thật 100%.
-               - **Thanh trượt động học rã mộng 4 pha (Kinematic Explode 0% -> 100%)**: Bóc tách chốt âm dương, con bọ, trến ngang và mộng đuôi én kèo suốt.
+               - Ứng dụng Thực tế Tăng cường AR 2 tỷ lệ & rã mộng 4 pha.
           files: |
             HueHeritageScanner.ipa
             HueHeritageAR.ipa

@@ -12,8 +12,8 @@ struct ARViewContainer: UIViewRepresentable {
         arView.delegate = manager
         arView.session.delegate = manager
 
-        // Hiển thị khung dây 3D wireframe trên bề mặt vật thể thực
-        arView.debugOptions = [.showWireframe]
+        // Chỉ hiển thị wireframe trên điện thoại khi tắt chế độ Camera Quét PC
+        arView.debugOptions = manager.sensorEyeMode ? [] : [.showWireframe]
 
         #if !targetEnvironment(simulator)
         manager.arView = arView
@@ -23,7 +23,12 @@ struct ARViewContainer: UIViewRepresentable {
         return arView
     }
 
-    func updateUIView(_ uiView: ARSCNView, context: Context) {}
+    func updateUIView(_ uiView: ARSCNView, context: Context) {
+        let expected: ARSCNDebugOptions = manager.sensorEyeMode ? [] : [.showWireframe]
+        if uiView.debugOptions != expected {
+            uiView.debugOptions = expected
+        }
+    }
 }
 
 private enum ActiveSheet: Int, Identifiable {
@@ -79,6 +84,16 @@ struct ContentView: View {
                                     .foregroundColor(.white)
                             }
                             .fixedSize()
+
+                            if scanner.sensorEyeMode {
+                                Text("CAM → PC")
+                                    .font(.system(size: 8, weight: .black, design: .monospaced))
+                                    .foregroundColor(.cyan)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Color.cyan.opacity(0.18))
+                                    .cornerRadius(4)
+                            }
 
                             if scanner.isLiveStreaming {
                                 HStack(spacing: 3) {
@@ -243,9 +258,15 @@ struct ContentView: View {
                                 .foregroundColor(.white)
                         }
                         Spacer()
-                        Text("HBIM: ±\(String(format: "%.1f", scanner.accuracyErrorMM))mm")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(scanner.accuracyErrorMM <= 1.5 ? .green : .orange)
+                        if scanner.sensorEyeMode {
+                            Text("GỬI PC: \(scanner.sentChunkCount)")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundColor(.cyan)
+                        } else {
+                            Text("HBIM: ±\(String(format: "%.1f", scanner.accuracyErrorMM))mm")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(scanner.accuracyErrorMM <= 1.5 ? .green : .orange)
+                        }
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 4)
@@ -539,6 +560,12 @@ struct SettingsSheet: View {
                 }
 
                 Section(header: Text("Tùy chọn Khảo sát 3D Di tích")) {
+                    Toggle("Chế độ Camera Quét (PC ghép Mesh & Point)", isOn: $scanner.sensorEyeMode)
+                    if scanner.sensorEyeMode {
+                        Text("iPhone chỉ thu cảm biến LiDAR & màu rồi truyền thô sang máy tính để PC xử lý ghép lưới và lọc điểm.")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
                     Toggle("Cảnh báo vùng thưa điểm (Đỏ)", isOn: $scanner.highlightMissing)
                     Toggle("Lọc mượt nhiễu LiDAR (Smoothing)", isOn: $scanner.enableSmoothing)
                     Toggle("Tự động đồng bộ liên tục", isOn: $scanner.autoSyncEnabled)
@@ -594,7 +621,7 @@ struct SettingsSheet: View {
                     HStack {
                         Text("Phiên bản")
                         Spacer()
-                        Text("v2.0 - QR + TCP HUE1 Z-up")
+                        Text("v3.1 - Camera Eye -> PC Fusion")
                             .foregroundColor(.secondary)
                     }
                 }

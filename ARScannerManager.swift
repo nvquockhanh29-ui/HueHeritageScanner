@@ -5,6 +5,7 @@ import SceneKit
 import Metal
 import simd
 import AVFoundation
+import CoreVideo
 import UIKit
 
 class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNViewDelegate {
@@ -14,6 +15,8 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     @Published var coverageQuality = "Chưa quét"
     @Published var isUploading = false
     @Published var isLiveStreaming = false
+    @Published var sensorEyeMode = true
+    @Published var sentChunkCount = 0
     @Published var enableSmoothing = true
     @Published var highlightMissing = true
     @Published var accuracyErrorMM: Double = 1.8
@@ -38,6 +41,9 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     private var lastMetricsUpdate: TimeInterval = 0
     private let colorTimeLock = NSLock()
     private var lastColorSampleTime: TimeInterval = 0
+    private let depthTimeLock = NSLock()
+    private var lastDepthSendTime: TimeInterval = 0
+    private var depthFrameSeq: UInt32 = 0
 
     // Kênh truyền TCP nhị phân HUE1 trên cổng 18080
     private let tcpClient = TCPStreamClient()
@@ -53,6 +59,9 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         if savedScale > 0.1 && savedScale < 10.0 {
             self.scaleMultiplier = savedScale
         }
+        tcpClient.onPacketSent = { [weak self] count in
+            self?.sentChunkCount += count
+        }
         tcpClient.onStateChange = { [weak self] state in
             guard let self = self else { return }
             switch state {
@@ -67,6 +76,9 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                 self.connectionStatusMsg = "Đã kết nối TCP \(host):\(port)"
                 if let msg = self.statusMessage, msg.contains("TCP") {
                     self.statusMessage = nil
+                }
+                if self.isLiveStreaming && self.sensorEyeMode {
+                    self.enqueueExistingAnchorsToPC()
                 }
             case .waiting(let reason):
                 self.isConnectedToLaptop = false
@@ -108,6 +120,9 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
             return nil
         }
 
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            configuration.frameSemantics.insert(.sceneDepth)
+        }
         configuration.environmentTexturing = .automatic
         configuration.planeDetection = [.horizontal, .vertical]
         return configuration
@@ -171,10 +186,12 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
             meshNodes.removeAll()
             currentAccuracyMM = 1.8
         }
+        tcpClient.clearPendingChunks()
         DispatchQueue.main.async {
             self.vertexCount = 0
             self.faceCount = 0
             self.missingAreaCount = 0
+            self.sentChunkCount = 0
             self.coverageQuality = "Chưa quét"
             self.accuracyErrorMM = 1.8
         }
@@ -230,10 +247,13 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         let meshList = anchors.compactMap { $0 as? ARMeshAnchor }
         guard !meshList.isEmpty else { return }
 
+        let thinMode = sensorEyeMode
+        let streamingNow = isLiveStreaming
+
         let now = Date().timeIntervalSince1970
         var shouldSampleColors = false
         colorTimeLock.lock()
-        if now - lastColorSampleTime > 0.25 {
+        if now - lastColorSampleTime > (thinMode ? 0.15 : 0.25) {
             lastColorSampleTime = now
             shouldSampleColors = true
         }
@@ -247,8 +267,27 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                 self.allMeshAnchors[anchor.identifier] = anchor
             }
 
-            // Quét và sơn màu ảnh thật lên các khối kiến trúc trong bán kính 5m trước camera
-            if let frame = currentFrame {
+            if thinMode {
+                // Chế độ Camera Quét (Sensor Eye): KHÔNG lặp qua toàn cảnh trên điện thoại;
+                // chỉ trích mẫu màu nhanh cho mảnh vừa cập nhật rồi bắn ngay sang PC ghép & xử lý.
+                for anchor in meshList {
+                    if let frame = currentFrame {
+                        let oldColors = self.anchorColors[anchor.identifier]
+                        let colors = self.sampleCameraColors(for: anchor, frame: frame, existingColors: oldColors)
+                        if !colors.isEmpty {
+                            self.anchorColors[anchor.identifier] = colors
+                        }
+                    }
+                    if streamingNow,
+                       let pkt = TCPStreamClient.encodeHUE1AnchorChunk(
+                           anchor: anchor,
+                           colors: self.anchorColors[anchor.identifier]
+                       ) {
+                        self.tcpClient.enqueueChunk(key: "a_\(anchor.identifier.uuidString)", data: pkt)
+                    }
+                }
+            } else if let frame = currentFrame {
+                // Chế độ truyền đầy đủ (legacy fallback): sơn màu ảnh thật trong bán kính 5m trước camera
                 let camPos = simd_float3(
                     frame.camera.transform.columns.3.x,
                     frame.camera.transform.columns.3.y,
@@ -271,6 +310,142 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
             }
             self.throttledUpdateMeshMetrics()
         }
+    }
+
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        guard sensorEyeMode,
+              isScanning,
+              isLiveStreaming,
+              isConnectedToLaptop,
+              let sceneDepth = frame.sceneDepth else {
+            return
+        }
+
+        let now = Date().timeIntervalSince1970
+        var shouldCapture = false
+        var seq: UInt32 = 0
+        depthTimeLock.lock()
+        if now - lastDepthSendTime >= 0.20 {
+            lastDepthSendTime = now
+            depthFrameSeq &+= 1
+            seq = depthFrameSeq
+            shouldCapture = true
+        }
+        depthTimeLock.unlock()
+        guard shouldCapture else { return }
+
+        let intrinsics = frame.camera.intrinsics
+        let fx = Float(intrinsics.columns.0.x)
+        let fy = Float(intrinsics.columns.1.y)
+        let cx = Float(intrinsics.columns.2.x)
+        let cy = Float(intrinsics.columns.2.y)
+        guard fx > 1.0 && fy > 1.0 else { return }
+
+        let depthMap = sceneDepth.depthMap
+        let confMap = sceneDepth.confidenceMap
+        let pixelBuffer = frame.capturedImage
+
+        CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+
+        if let cm = confMap {
+            CVPixelBufferLockBaseAddress(cm, .readOnly)
+        }
+        defer {
+            if let cm = confMap {
+                CVPixelBufferUnlockBaseAddress(cm, .readOnly)
+            }
+        }
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let depthBase = CVPixelBufferGetBaseAddress(depthMap)?.assumingMemoryBound(to: UInt8.self),
+              let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)?.assumingMemoryBound(to: UInt8.self),
+              let uvBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1)?.assumingMemoryBound(to: UInt8.self) else {
+            return
+        }
+
+        let dW = CVPixelBufferGetWidth(depthMap)
+        let dH = CVPixelBufferGetHeight(depthMap)
+        let depthStrideBytes = CVPixelBufferGetBytesPerRow(depthMap)
+
+        let cW = CVPixelBufferGetWidth(pixelBuffer)
+        let cH = CVPixelBufferGetHeight(pixelBuffer)
+        let yStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        let uvStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
+        guard dW > 0, dH > 0, cW > 0, cH > 0 else { return }
+
+        let confBase = confMap.flatMap { CVPixelBufferGetBaseAddress($0)?.assumingMemoryBound(to: UInt8.self) }
+        let confStrideBytes = confMap.map { CVPixelBufferGetBytesPerRow($0) } ?? 0
+
+        let step = 4
+        let scaleX = Float(cW) / Float(dW)
+        let scaleY = Float(cH) / Float(dH)
+        let estCount = ((dW + step - 1) / step) * ((dH + step - 1) / step)
+
+        var localPoints: [Float32] = []
+        localPoints.reserveCapacity(estCount * 3)
+        var colors: [UInt8] = []
+        colors.reserveCapacity(estCount * 3)
+
+        var dy = 0
+        while dy < dH {
+            let depthRow = depthBase.advanced(by: dy * depthStrideBytes)
+            let depthFloats = UnsafePointer<Float32>(OpaquePointer(depthRow))
+            let confRow = confBase?.advanced(by: dy * confStrideBytes)
+            let imgY = (Float(dy) + 0.5) * scaleY
+            let py = Int(imgY)
+
+            if py >= 0 && py < cH {
+                let yRowOffset = py * yStride
+                let uvRowOffset = (py / 2) * uvStride
+                var dx = 0
+                while dx < dW {
+                    if let cr = confRow, cr[dx] < 1 {
+                        dx += step
+                        continue
+                    }
+                    let d = depthFloats[dx]
+                    if d.isFinite && d > 0.15 && d < 4.5 {
+                        let imgX = (Float(dx) + 0.5) * scaleX
+                        let px = Int(imgX)
+                        if px >= 0 && px < cW {
+                            let xCam = (imgX - cx) * d / fx
+                            let yCam = -(imgY - cy) * d / fy
+                            let zCam = -d
+
+                            localPoints.append(Float32(xCam))
+                            localPoints.append(Float32(yCam))
+                            localPoints.append(Float32(zCam))
+
+                            let yVal = Float(yBase[yRowOffset + px])
+                            let uvCol = (px / 2) * 2
+                            let cbVal = Float(uvBase[uvRowOffset + uvCol]) - 128.0
+                            let crVal = Float(uvBase[uvRowOffset + uvCol + 1]) - 128.0
+
+                            colors.append(UInt8(clamping: Int(yVal + 1.402 * crVal)))
+                            colors.append(UInt8(clamping: Int(yVal - 0.344136 * cbVal - 0.714136 * crVal)))
+                            colors.append(UInt8(clamping: Int(yVal + 1.772 * cbVal)))
+                        }
+                    }
+                    dx += step
+                }
+            }
+            dy += step
+        }
+
+        guard !localPoints.isEmpty,
+              let packet = TCPStreamClient.encodeHUE1SensorPoints(
+                  frameSeq: seq,
+                  cameraTransform: frame.camera.transform,
+                  localPoints: localPoints,
+                  colors: colors
+              ) else {
+            return
+        }
+
+        tcpClient.enqueueChunk(key: "depth_latest", data: packet)
     }
 
     func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
@@ -406,7 +581,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     // MARK: - ARSCNViewDelegate: Hiển thị Wireframe Mesh
 
     func renderer(_ renderer: SCNSceneRenderer, nodeFor anchor: ARAnchor) -> SCNNode? {
-        guard let meshAnchor = anchor as? ARMeshAnchor else { return nil }
+        guard !sensorEyeMode, let meshAnchor = anchor as? ARMeshAnchor else { return nil }
 
         let node = SCNNode()
         node.geometry = createVisualizationGeometry(meshAnchor: meshAnchor)
@@ -417,7 +592,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     }
 
     func renderer(_ renderer: SCNSceneRenderer, didUpdate node: SCNNode, for anchor: ARAnchor) {
-        guard let meshAnchor = anchor as? ARMeshAnchor else { return }
+        guard !sensorEyeMode, let meshAnchor = anchor as? ARMeshAnchor else { return }
         let curCount = node.geometry?.sources.first?.vectorCount ?? 0
         if abs(curCount - meshAnchor.geometry.vertices.count) > 20 {
             node.geometry = createVisualizationGeometry(meshAnchor: meshAnchor)
@@ -519,12 +694,33 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         currentServerIP = serverIP
         currentServerPort = port
         isLiveStreaming = true
+        if !isScanning {
+            startSession()
+        }
         tcpClient.connect(host: serverIP, port: port)
 
         liveStreamTimer?.invalidate()
-        liveStreamTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
-            guard let self = self, self.isScanning, self.vertexCount > 0 else { return }
-            self.streamLiveMeshBatch()
+        liveStreamTimer = nil
+        if !sensorEyeMode {
+            liveStreamTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
+                guard let self = self, self.isScanning, self.vertexCount > 0 else { return }
+                self.streamLiveMeshBatch()
+            }
+        }
+    }
+
+    private func enqueueExistingAnchorsToPC() {
+        meshQueue.async { [weak self] in
+            guard let self = self, self.isLiveStreaming, self.sensorEyeMode else { return }
+            let anchors = self.allMeshAnchors.values.sorted { $0.identifier.uuidString < $1.identifier.uuidString }
+            for anchor in anchors {
+                if let pkt = TCPStreamClient.encodeHUE1AnchorChunk(
+                    anchor: anchor,
+                    colors: self.anchorColors[anchor.identifier]
+                ) {
+                    self.tcpClient.enqueueChunk(key: "a_\(anchor.identifier.uuidString)", data: pkt)
+                }
+            }
         }
     }
 
@@ -746,11 +942,35 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
             let anchorsSnapshot = Array(self.allMeshAnchors.values)
             let colorsSnapshot = self.anchorColors
 
-            guard !anchorsSnapshot.isEmpty,
-                  let packet = TCPStreamClient.encodeHUE1Mesh(
-                      anchors: anchorsSnapshot,
-                      anchorColors: colorsSnapshot
-                  ) else {
+            guard !anchorsSnapshot.isEmpty else {
+                DispatchQueue.main.async {
+                    if !isBackgroundStream { self.isUploading = false }
+                    completion(false, "Chưa có dữ liệu quét để đồng bộ")
+                }
+                return
+            }
+
+            if self.sensorEyeMode && self.tcpClient.isConnected(to: serverIP, port: port) {
+                for anchor in anchorsSnapshot {
+                    if let pkt = TCPStreamClient.encodeHUE1AnchorChunk(
+                        anchor: anchor,
+                        colors: colorsSnapshot[anchor.identifier]
+                    ) {
+                        self.tcpClient.enqueueChunk(key: "a_\(anchor.identifier.uuidString)", data: pkt)
+                    }
+                }
+                DispatchQueue.main.async {
+                    if !isBackgroundStream { self.isUploading = false }
+                    completion(true, "Đã đẩy \(anchorsSnapshot.count) mảnh sang PC để ghép Mesh & Point!")
+                }
+                return
+            }
+
+            guard let packet = TCPStreamClient.encodeHUE1Mesh(
+                anchors: anchorsSnapshot,
+                anchorColors: colorsSnapshot,
+                scale: self.scaleMultiplier
+            ) else {
                 DispatchQueue.main.async {
                     if !isBackgroundStream { self.isUploading = false }
                     completion(false, "Chưa có dữ liệu quét để đồng bộ")

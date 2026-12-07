@@ -26,8 +26,12 @@ final class TCPStreamClient {
     private var reconnectWorkItem: DispatchWorkItem?
     private var keepaliveTimer: DispatchSourceTimer?
     private var lastSendTime: TimeInterval = 0
+    private var pendingChunks: [String: Data] = [:]
+    private var pendingOrder: [String] = []
+    private let maxPendingChunks = 64
 
     var onStateChange: ((TCPConnectionState) -> Void)?
+    var onPacketSent: ((Int) -> Void)?
 
     deinit {
         let work = reconnectWorkItem
@@ -99,9 +103,81 @@ final class TCPStreamClient {
                     completion?(false)
                 } else {
                     self.lastSendTime = Date().timeIntervalSince1970
+                    self.notifyPacketSent(1)
+                    self.drainPendingQueueIfIdle()
                     completion?(true)
                 }
             })
+        }
+    }
+
+    /// Đưa một gói chunk siêu nhẹ (anchor_chunk hoặc sensor_points) vào hàng đợi latest-wins.
+    /// Nếu cùng key cập nhật trước khi gửi, bản mới nhất ghi đè bản cũ giúp loại bỏ hoàn toàn độ trễ tích tụ.
+    func enqueueChunk(key: String, data: Data) {
+        queue.async { [weak self] in
+            guard let self = self,
+                  let conn = self.connection,
+                  conn.state == .ready else {
+                return
+            }
+
+            if self.pendingChunks[key] == nil {
+                if self.pendingOrder.count >= self.maxPendingChunks,
+                   let droppedKey = self.pendingOrder.first {
+                    self.pendingOrder.removeFirst()
+                    self.pendingChunks.removeValue(forKey: droppedKey)
+                }
+                self.pendingOrder.append(key)
+            }
+            self.pendingChunks[key] = data
+            self.drainPendingQueueIfIdle()
+        }
+    }
+
+    func clearPendingChunks() {
+        queue.async { [weak self] in
+            self?.pendingChunks.removeAll()
+            self?.pendingOrder.removeAll()
+        }
+    }
+
+    private func drainPendingQueueIfIdle() {
+        guard let conn = self.connection,
+              conn.state == .ready,
+              !self.isSending,
+              !self.pendingOrder.isEmpty else {
+            return
+        }
+
+        let key = self.pendingOrder.removeFirst()
+        guard let payload = self.pendingChunks.removeValue(forKey: key) else {
+            self.drainPendingQueueIfIdle()
+            return
+        }
+
+        self.isSending = true
+        conn.send(content: payload, completion: .contentProcessed { [weak self] error in
+            guard let self = self, self.connection === conn else {
+                return
+            }
+            self.isSending = false
+            if let err = error {
+                self.stopKeepaliveTimer()
+                self.connection = nil
+                conn.cancel()
+                self.notifyState(.failed(err.localizedDescription))
+                self.scheduleReconnectIfNeeded()
+            } else {
+                self.lastSendTime = Date().timeIntervalSince1970
+                self.notifyPacketSent(1)
+                self.drainPendingQueueIfIdle()
+            }
+        })
+    }
+
+    private func notifyPacketSent(_ count: Int) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onPacketSent?(count)
         }
     }
 
@@ -215,7 +291,8 @@ final class TCPStreamClient {
             guard let self = self,
                   let conn = self.connection,
                   conn.state == .ready,
-                  !self.isSending else {
+                  !self.isSending,
+                  self.pendingOrder.isEmpty else {
                 return
             }
             // Chỉ gửi heartbeat khi rảnh >= 1.5s để luồng quét 0.6s không bị chèn gói ping thừa.
@@ -270,6 +347,8 @@ final class TCPStreamClient {
         reconnectWorkItem = nil
         stopKeepaliveTimer()
         isSending = false
+        pendingChunks.removeAll()
+        pendingOrder.removeAll()
         if let conn = connection {
             connection = nil
             conn.stateUpdateHandler = nil
@@ -453,58 +532,15 @@ final class TCPStreamClient {
 
         var vOffset: UInt32 = 0
         for anchor in sortedAnchors {
-            let vCount = anchor.geometry.vertices.count
-            let faces = anchor.geometry.faces
-
-            if faces.primitiveType == .triangle,
-               faces.indexCountPerPrimitive == 3,
-               (faces.bytesPerIndex == 2 || faces.bytesPerIndex == 4),
-               faces.count > 0,
-               vCount > 0 {
-                let faceStride = faces.bytesPerIndex * faces.indexCountPerPrimitive
-                let rawBuf = faces.buffer.contents()
-
-                for f in 0..<faces.count {
-                    let rowPtr = rawBuf.advanced(by: f * faceStride)
-                    let i0: Int
-                    let i1: Int
-                    let i2: Int
-                    if faces.bytesPerIndex == 2 {
-                        let p = rowPtr.assumingMemoryBound(to: UInt16.self)
-                        i0 = Int(p[0])
-                        i1 = Int(p[1])
-                        i2 = Int(p[2])
-                    } else if faces.bytesPerIndex == 4 {
-                        let p = rowPtr.assumingMemoryBound(to: UInt32.self)
-                        i0 = Int(p[0])
-                        i1 = Int(p[1])
-                        i2 = Int(p[2])
-                    } else {
-                        continue
-                    }
-
-                    if i0 >= 0 && i0 < vCount && i1 >= 0 && i1 < vCount && i2 >= 0 && i2 < vCount {
-                        faceIndices.append(vOffset + UInt32(i0))
-                        faceIndices.append(vOffset + UInt32(i1))
-                        faceIndices.append(vOffset + UInt32(i2))
-                    }
-                }
-            }
-
-            vOffset += UInt32(vCount)
+            appendLocalFaces(of: anchor, vertexOffset: vOffset, into: &faceIndices)
+            vOffset += UInt32(anchor.geometry.vertices.count)
         }
 
         let nFaces = faceIndices.count / 3
         let packetType: UInt16 = (nFaces > 0) ? 2 : 1
 
         var data = Data(capacity: 16 + (totalVerts * 15) + (nFaces * 12))
-
-        // 16-byte Little-Endian Header (<4sHHII)
-        data.append(contentsOf: [0x48, 0x55, 0x45, 0x31]) // "HUE1"
-        appendLittleEndian(UInt16(1), to: &data)
-        appendLittleEndian(packetType, to: &data)
-        appendLittleEndian(UInt32(totalVerts), to: &data)
-        appendLittleEndian(UInt32(nFaces), to: &data)
+        appendHeader(packetType: packetType, nVerts: totalVerts, nFaces: nFaces, to: &data)
 
         // 1. Positions: Float32 (x, -z, y) — đúng 12 byte/đỉnh
         for anchor in sortedAnchors {
@@ -527,19 +563,7 @@ final class TCPStreamClient {
 
         // 2. Colors: UInt8 RGB — luôn có đủ nVerts * 3 byte
         for anchor in sortedAnchors {
-            let vCount = anchor.geometry.vertices.count
-            let clr = anchorColors[anchor.identifier]
-            for i in 0..<vCount {
-                if let clr = clr, (i * 3 + 2) < clr.count {
-                    data.append(clr[i * 3])
-                    data.append(clr[i * 3 + 1])
-                    data.append(clr[i * 3 + 2])
-                } else {
-                    data.append(215)
-                    data.append(180)
-                    data.append(140)
-                }
-            }
+            appendVertexColors(vCount: anchor.geometry.vertices.count, colors: anchorColors[anchor.identifier], to: &data)
         }
 
         // 3. Faces: UInt32 triangle vertex indices — đúng 12 byte/tam giác
@@ -548,6 +572,145 @@ final class TCPStreamClient {
         }
 
         return data
+    }
+
+    // MARK: - Sensor Eye Streaming Encoders (Camera nhẹ trên iPhone -> PC ghép Mesh & Point Cloud)
+
+    /// Đóng gói 1 mảnh `ARMeshAnchor` thô (packet_type=3) gồm 16-byte UUID + 4x4 transform + tọa độ local.
+    /// Điện thoại không nhân ma trận hay ghép toàn bộ scene; PC thực hiện biến đổi Z-up & hàn nối mảnh.
+    static func encodeHUE1AnchorChunk(
+        anchor: ARMeshAnchor,
+        colors: [UInt8]?
+    ) -> Data? {
+        let vertices = anchor.geometry.vertices
+        let vCount = vertices.count
+        guard vCount > 0 else { return nil }
+
+        var faceIndices: [UInt32] = []
+        faceIndices.reserveCapacity(anchor.geometry.faces.count * 3)
+        appendLocalFaces(of: anchor, vertexOffset: 0, into: &faceIndices)
+        let nFaces = faceIndices.count / 3
+
+        var data = Data(capacity: 96 + (vCount * 15) + (nFaces * 12))
+        appendHeader(packetType: 3, nVerts: vCount, nFaces: nFaces, to: &data)
+
+        // Sub-header 80 byte: 16B UUID + 64B column-major Float32 transform
+        var rawUUID = anchor.identifier.uuid
+        withUnsafeBytes(of: &rawUUID) { data.append(contentsOf: $0) }
+        appendMatrix4x4LE(anchor.transform, to: &data)
+
+        // Local vertices (Float32 x, y, z trong hệ ARMeshAnchor local)
+        let vBuf = vertices.buffer.contents()
+        let vOffsetBytes = vertices.offset
+        let vStride = vertices.stride
+        for i in 0..<vCount {
+            let ptr = vBuf.advanced(by: vOffsetBytes + (vStride * i)).assumingMemoryBound(to: Float.self)
+            appendFloat32LE(Float32(ptr[0]), to: &data)
+            appendFloat32LE(Float32(ptr[1]), to: &data)
+            appendFloat32LE(Float32(ptr[2]), to: &data)
+        }
+
+        appendVertexColors(vCount: vCount, colors: colors, to: &data)
+        for idx in faceIndices {
+            appendLittleEndian(idx, to: &data)
+        }
+        return data
+    }
+
+    /// Đóng gói đám mây điểm độ sâu LiDAR camera-local + camera pose (packet_type=4).
+    /// PC sử dụng cameraTransform để chiếu, tích lũy Voxel Grid và lọc nhiễu thời gian thực.
+    static func encodeHUE1SensorPoints(
+        frameSeq: UInt32,
+        cameraTransform: simd_float4x4,
+        localPoints: [Float32],
+        colors: [UInt8]
+    ) -> Data? {
+        let nPoints = localPoints.count / 3
+        guard nPoints > 0, colors.count >= nPoints * 3 else { return nil }
+
+        var data = Data(capacity: 84 + (nPoints * 15))
+        appendHeader(packetType: 4, nVerts: nPoints, nFaces: 0, to: &data)
+
+        // Sub-header 68 byte: 4B frameSeq + 64B column-major Float32 camera transform
+        appendLittleEndian(frameSeq, to: &data)
+        appendMatrix4x4LE(cameraTransform, to: &data)
+
+        for i in 0..<(nPoints * 3) {
+            appendFloat32LE(localPoints[i], to: &data)
+        }
+        data.append(contentsOf: colors[0..<(nPoints * 3)])
+        return data
+    }
+
+    // MARK: - Binary Serialization Helpers
+
+    private static func appendHeader(packetType: UInt16, nVerts: Int, nFaces: Int, to data: inout Data) {
+        data.append(contentsOf: [0x48, 0x55, 0x45, 0x31]) // "HUE1"
+        appendLittleEndian(UInt16(1), to: &data)
+        appendLittleEndian(packetType, to: &data)
+        appendLittleEndian(UInt32(nVerts), to: &data)
+        appendLittleEndian(UInt32(nFaces), to: &data)
+    }
+
+    private static func appendMatrix4x4LE(_ m: simd_float4x4, to data: inout Data) {
+        for col in [m.columns.0, m.columns.1, m.columns.2, m.columns.3] {
+            appendFloat32LE(Float32(col.x), to: &data)
+            appendFloat32LE(Float32(col.y), to: &data)
+            appendFloat32LE(Float32(col.z), to: &data)
+            appendFloat32LE(Float32(col.w), to: &data)
+        }
+    }
+
+    private static func appendLocalFaces(of anchor: ARMeshAnchor, vertexOffset: UInt32, into faceIndices: inout [UInt32]) {
+        let vCount = anchor.geometry.vertices.count
+        let faces = anchor.geometry.faces
+        guard faces.primitiveType == .triangle,
+              faces.indexCountPerPrimitive == 3,
+              (faces.bytesPerIndex == 2 || faces.bytesPerIndex == 4),
+              faces.count > 0,
+              vCount > 0 else {
+            return
+        }
+
+        let faceStride = faces.bytesPerIndex * faces.indexCountPerPrimitive
+        let rawBuf = faces.buffer.contents()
+        for f in 0..<faces.count {
+            let rowPtr = rawBuf.advanced(by: f * faceStride)
+            let i0: Int
+            let i1: Int
+            let i2: Int
+            if faces.bytesPerIndex == 2 {
+                let p = rowPtr.assumingMemoryBound(to: UInt16.self)
+                i0 = Int(p[0])
+                i1 = Int(p[1])
+                i2 = Int(p[2])
+            } else {
+                let p = rowPtr.assumingMemoryBound(to: UInt32.self)
+                i0 = Int(p[0])
+                i1 = Int(p[1])
+                i2 = Int(p[2])
+            }
+
+            if i0 >= 0 && i0 < vCount && i1 >= 0 && i1 < vCount && i2 >= 0 && i2 < vCount {
+                faceIndices.append(vertexOffset + UInt32(i0))
+                faceIndices.append(vertexOffset + UInt32(i1))
+                faceIndices.append(vertexOffset + UInt32(i2))
+            }
+        }
+    }
+
+    private static func appendVertexColors(vCount: Int, colors: [UInt8]?, to data: inout Data) {
+        for i in 0..<vCount {
+            if let clr = colors, (i * 3 + 2) < clr.count {
+                data.append(clr[i * 3])
+                data.append(clr[i * 3 + 1])
+                data.append(clr[i * 3 + 2])
+            } else {
+                data.append(215)
+                data.append(180)
+                data.append(140)
+            }
+        }
     }
 
     private static func appendLittleEndian<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
