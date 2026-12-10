@@ -46,7 +46,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     private var rawPointPositions: [SIMD3<Float>] = []
     private var rawPointColors: [UInt8] = []
     private var rawVoxelSet: Set<Int64> = []
-    private let maxRawPoints = 450_000
+    private let maxRawPoints = 1_200_000
 
     // Throttling để tối ưu hiệu năng và tránh nghẽn bộ nhớ
     private var lastMetricsUpdate: TimeInterval = 0
@@ -281,7 +281,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         let now = Date().timeIntervalSince1970
         var shouldSampleColors = false
         colorTimeLock.lock()
-        if now - lastColorSampleTime > (thinMode ? 0.15 : 0.25) {
+        if now - lastColorSampleTime > (thinMode ? 0.10 : 0.16) {
             lastColorSampleTime = now
             shouldSampleColors = true
         }
@@ -351,7 +351,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         var shouldCapture = false
         var seq: UInt32 = 0
         depthTimeLock.lock()
-        let minInterval: TimeInterval = (scanMode == .pointCloud) ? 0.16 : 0.20
+        let minInterval: TimeInterval = (scanMode == .pointCloud || scanMode == .livestreamPC) ? 0.10 : 0.14
         if now - lastDepthSendTime >= minInterval {
             lastDepthSendTime = now
             depthFrameSeq &+= 1
@@ -437,6 +437,14 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                     }
                     let d = depthFloats[dx]
                     if d.isFinite && d > 0.15 && d <= maxRange {
+                        // Lọc điểm nhiễu biên (flying pixel) khi độ sâu nhảy vọt > 12cm
+                        if dx + 1 < dW {
+                            let dNext = depthFloats[dx + 1]
+                            if dNext.isFinite && abs(d - dNext) > 0.12 {
+                                dx += step
+                                continue
+                            }
+                        }
                         let imgX = (Float(dx) + 0.5) * scaleX
                         let px = Int(imgX)
                         if px >= 0 && px < cW {

@@ -247,24 +247,36 @@ struct ContentView: View {
 
                     Spacer()
 
-                    // Livestream PC Pill
-                    if scanner.scanMode == .livestreamPC || scanner.scanConfig.streamToPCWhileScanning {
+                    // Livestream PC Pill + 1-Tap QR Button
+                    HStack(spacing: 6) {
                         Button(action: { activeModal = .settings }) {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 5) {
                                 Circle()
                                     .fill(scanner.isConnectedToLaptop ? Color.green : Color.orange)
                                     .frame(width: 7, height: 7)
                                 Text(scanner.isConnectedToLaptop ? "PC :\(validServerPort)" : "PC OFFLINE")
                                     .font(.system(size: 11, weight: .bold, design: .monospaced))
                                     .foregroundColor(.white)
-                                Image(systemName: "qrcode.viewfinder")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(.cyan)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.black.opacity(0.60))
+                            .padding(.vertical, 7)
+                            .background(Color.black.opacity(0.62))
                             .cornerRadius(16)
+                        }
+
+                        Button(action: {
+                            scanner.pauseForQR()
+                            activeModal = .qrScanner
+                        }) {
+                            Image(systemName: "qrcode.viewfinder")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundColor(.cyan)
+                                .frame(width: 36, height: 36)
+                                .background(Color.black.opacity(0.62))
+                                .clipShape(Circle())
                         }
                     }
 
@@ -459,49 +471,74 @@ struct ContentView: View {
 
     private var quickTuneOverlay: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 8) {
                 Text("Confidence")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.85))
-                    .frame(width: 72, alignment: .leading)
-                Picker("", selection: $scanner.scanConfig.confidence) {
+                    .foregroundColor(.white.opacity(0.9))
+                    .frame(width: 68, alignment: .leading)
+                HStack(spacing: 6) {
                     ForEach(ScanConfidence.allCases) { c in
-                        Text(c.label).tag(c)
+                        let selected = scanner.scanConfig.confidence == c
+                        Button(action: { scanner.scanConfig.confidence = c }) {
+                            Text(c.label)
+                                .font(.system(size: 12, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .foregroundColor(selected ? .black : .white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(selected ? Color.white : Color.white.opacity(0.14))
+                                .cornerRadius(8)
+                        }
                     }
                 }
-                .pickerStyle(.segmented)
             }
 
-            HStack {
+            HStack(spacing: 8) {
                 Text("Resolution")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.85))
-                    .frame(width: 72, alignment: .leading)
-                Picker("", selection: $scanner.scanConfig.resolution) {
+                    .foregroundColor(.white.opacity(0.9))
+                    .frame(width: 68, alignment: .leading)
+                HStack(spacing: 5) {
                     ForEach(ScanResolution.allCases) { r in
-                        Text(r.label).tag(r)
+                        let selected = scanner.scanConfig.resolution == r
+                        Button(action: { scanner.scanConfig.resolution = r }) {
+                            Text(r.label)
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .foregroundColor(selected ? .black : .white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(selected ? Color.white : Color.white.opacity(0.14))
+                                .cornerRadius(8)
+                        }
                     }
                 }
-                .pickerStyle(.segmented)
             }
 
             HStack {
                 Text("Range \(String(format: "%.1fm", scanner.scanConfig.maxRangeMeters))")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.85))
-                    .frame(width: 72, alignment: .leading)
+                    .foregroundColor(.white.opacity(0.9))
+                    .frame(width: 68, alignment: .leading)
                 Slider(value: $scanner.scanConfig.maxRangeMeters, in: 0.5...5.0, step: 0.5)
                     .accentColor(.cyan)
             }
 
-            Toggle("Truyền trực tiếp sang PC (Livestream 3D)", isOn: $scanner.scanConfig.streamToPCWhileScanning)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.cyan)
-                .tint(.cyan)
+            Toggle(isOn: $scanner.scanConfig.streamToPCWhileScanning) {
+                Text("Truyền trực tiếp sang PC")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.cyan)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .tint(.cyan)
         }
         .padding(12)
-        .background(Color.black.opacity(0.75))
+        .background(Color.black.opacity(0.78))
         .cornerRadius(12)
+        .colorScheme(.dark)
     }
 
     // MARK: - Actions
@@ -536,8 +573,10 @@ struct ContentView: View {
             pendingAutoConnectTarget = nil
             scanner.resumeAfterQR()
             scanner.setScanMode(.livestreamPC)
+            scanner.scanConfig.streamToPCWhileScanning = true
+            scanner.isRecording = true
             scanner.connectAndStartStream(serverIP: target.host, port: target.port)
-            showToast("Đã kết nối Livestream PC \(target.host):\(target.port)")
+            showToast("Đã kết nối & đang truyền 3D sang PC \(target.host):\(target.port)")
             return
         }
 
