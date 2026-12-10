@@ -184,8 +184,8 @@ struct ContentView: View {
                 )
             case .qrScanner:
                 QRScannerView(
-                    onScanned: { target in
-                        serverIP = target.ip
+                    onCodeScanned: { target in
+                        serverIP = target.host
                         serverPort = Int(target.port)
                         pendingAutoConnectTarget = target
                         activeModal = nil
@@ -536,8 +536,8 @@ struct ContentView: View {
             pendingAutoConnectTarget = nil
             scanner.resumeAfterQR()
             scanner.setScanMode(.livestreamPC)
-            scanner.connectAndStartStream(serverIP: target.ip, port: target.port)
-            showToast("Đã kết nối Livestream PC \(target.ip):\(target.port)")
+            scanner.connectAndStartStream(serverIP: target.host, port: target.port)
+            showToast("Đã kết nối Livestream PC \(target.host):\(target.port)")
             return
         }
 
