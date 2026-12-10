@@ -13,6 +13,16 @@ final class RoomPlanCoordinator: NSObject, RoomCaptureViewDelegate, ObservableOb
 
     weak var roomCaptureView: RoomCaptureView?
 
+    override init() {
+        super.init()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init()
+    }
+
+    func encode(with coder: NSCoder) {}
+
     func startCapture() {
         let config = RoomCaptureSession.Configuration()
         roomCaptureView?.captureSession.run(configuration: config)
