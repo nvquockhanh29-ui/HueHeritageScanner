@@ -34,6 +34,83 @@ final class ScanStorageManager: ObservableObject {
         scansRootURL.appendingPathComponent(scanID.uuidString, isDirectory: true)
     }
 
+    private var autosaveDirURL: URL {
+        scansRootURL.appendingPathComponent("_autosave", isDirectory: true)
+    }
+
+    private var autosavePLYURL: URL {
+        autosaveDirURL.appendingPathComponent("checkpoint.ply")
+    }
+
+    private var autosaveMetaURL: URL {
+        autosaveDirURL.appendingPathComponent("checkpoint_meta.json")
+    }
+
+    func hasCrashCheckpoint() -> Bool {
+        fileManager.fileExists(atPath: autosavePLYURL.path)
+    }
+
+    func clearCrashCheckpoint() {
+        ioQueue.async { [weak self] in
+            guard let self = self else { return }
+            try? self.fileManager.removeItem(at: self.autosaveDirURL)
+        }
+    }
+
+    func saveCrashCheckpoint(
+        scanMode: ScanMode,
+        positions: [SIMD3<Float>],
+        colors: [UInt8],
+        normals: [SIMD3<Float>] = [],
+        faces: [UInt32] = []
+    ) {
+        guard !positions.isEmpty else { return }
+        ioQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.ensureRootDirectory()
+            try? self.fileManager.createDirectory(at: self.autosaveDirURL, withIntermediateDirectories: true)
+            let plyData = Self.encodeBinaryPLY(positions: positions, colors: colors, normals: normals, faces: faces)
+            try? plyData.write(to: self.autosavePLYURL, options: .atomic)
+            let meta: [String: String] = ["scanMode": scanMode.rawValue]
+            if let metaData = try? JSONSerialization.data(withJSONObject: meta) {
+                try? metaData.write(to: self.autosaveMetaURL, options: .atomic)
+            }
+        }
+    }
+
+    func recoverCrashCheckpoint(completion: @escaping (ScanRecord?) -> Void) {
+        ioQueue.async { [weak self] in
+            guard let self = self,
+                  let data = try? Data(contentsOf: self.autosavePLYURL),
+                  let geom = Self.decodeBinaryPLY(data),
+                  !geom.positions.isEmpty else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            var mode: ScanMode = .lidar
+            if let mData = try? Data(contentsOf: self.autosaveMetaURL),
+               let obj = try? JSONSerialization.jsonObject(with: mData) as? [String: String],
+               let raw = obj["scanMode"],
+               let parsed = ScanMode(rawValue: raw) {
+                mode = parsed
+            }
+            let badge: ScanBadgeType = geom.faces.isEmpty ? .pointCloud : .textured
+            try? self.fileManager.removeItem(at: self.autosaveDirURL)
+            self.saveGeometryScan(
+                title: "Recovered Scan",
+                scanMode: mode,
+                badgeType: badge,
+                positions: geom.positions,
+                colors: geom.colors,
+                normals: geom.normals,
+                faces: geom.faces,
+                imageCount: max(1, geom.positions.count / 1500),
+                thumbnail: nil,
+                completion: completion
+            )
+        }
+    }
+
     func thumbnailURL(for scanID: UUID) -> URL {
         folderURL(for: scanID).appendingPathComponent("thumbnail.jpg")
     }

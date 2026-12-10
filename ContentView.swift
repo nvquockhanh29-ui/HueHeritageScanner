@@ -60,6 +60,7 @@ struct ContentView: View {
     @State private var showQuickTunePanel = false
     @State private var isExpandedView = true
     @State private var showHelpAlert = false
+    @State private var showRecoveryAlert = false
     @State private var isSavingScan = false
 
     @State private var pendingQRTransition = false
@@ -200,6 +201,25 @@ struct ContentView: View {
             Button("Đóng", role: .cancel) {}
         } message: {
             Text(scanner.scanMode.helpDescription)
+        }
+        .onAppear {
+            if storage.hasCrashCheckpoint() {
+                showRecoveryAlert = true
+            }
+        }
+        .alert("Khôi phục bản quét chưa lưu", isPresented: $showRecoveryAlert) {
+            Button("Khôi phục") {
+                storage.recoverCrashCheckpoint { rec in
+                    if let rec = rec {
+                        activeModal = .viewer(rec)
+                    }
+                }
+            }
+            Button("Bỏ qua", role: .destructive) {
+                storage.clearCrashCheckpoint()
+            }
+        } message: {
+            Text("Phát hiện dữ liệu quét LiDAR được lưu tự động trước khi ứng dụng đóng đột ngột. Bạn có muốn khôi phục lại không?")
         }
     }
 

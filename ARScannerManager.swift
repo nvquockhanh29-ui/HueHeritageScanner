@@ -59,6 +59,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     // Kênh truyền TCP nhị phân HUE1 trên cổng 18080
     private let tcpClient = TCPStreamClient()
     private var liveStreamTimer: Timer?
+    private var autosaveTimer: Timer?
     private var currentServerIP: String = "192.168.137.1"
     private var currentServerPort: UInt16 = 18080
     private var wasScanningBeforeQR = false
@@ -106,6 +107,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
 
     deinit {
         liveStreamTimer?.invalidate()
+        autosaveTimer?.invalidate()
         tcpClient.disconnect()
     }
 
@@ -775,8 +777,49 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     func startRecording(serverIP: String, port: UInt16 = 18080) {
         resetScan()
         isRecording = true
+        autosaveTimer?.invalidate()
+        autosaveTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
+            self?.writeAutosaveCheckpoint()
+        }
         if scanMode == .livestreamPC || scanConfig.streamToPCWhileScanning {
             startLiveStream(serverIP: serverIP, port: port)
+        }
+    }
+
+    private func writeAutosaveCheckpoint() {
+        guard isRecording else { return }
+        let modeSnap = scanMode
+        let scaleSnap = scaleMultiplier
+        meshQueue.async { [weak self] in
+            guard let self = self else { return }
+            if !self.rawPointPositions.isEmpty {
+                ScanStorageManager.shared.saveCrashCheckpoint(
+                    scanMode: modeSnap,
+                    positions: self.rawPointPositions,
+                    colors: self.rawPointColors
+                )
+                return
+            }
+            let anchors = Array(self.allMeshAnchors.values)
+            guard !anchors.isEmpty else { return }
+            var positions: [SIMD3<Float>] = []
+            var colors: [UInt8] = []
+            for anchor in anchors {
+                let verts = anchor.geometry.vertices
+                let tf = anchor.transform
+                let clr = self.anchorColors[anchor.identifier]
+                for i in 0..<verts.count {
+                    let v = verts[i]
+                    let w = simd_mul(tf, simd_float4(v.x, v.y, v.z, 1.0))
+                    positions.append(SIMD3<Float>(w.x * scaleSnap, w.y * scaleSnap, w.z * scaleSnap))
+                    if let clr = clr, (i * 3 + 2) < clr.count {
+                        colors.append(clr[i * 3]); colors.append(clr[i * 3 + 1]); colors.append(clr[i * 3 + 2])
+                    } else {
+                        colors.append(contentsOf: [215, 195, 170])
+                    }
+                }
+            }
+            ScanStorageManager.shared.saveCrashCheckpoint(scanMode: modeSnap, positions: positions, colors: colors)
         }
     }
 
@@ -790,6 +833,9 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     ) {
         let thumb = captureViewportThumbnail()
         isRecording = false
+        autosaveTimer?.invalidate()
+        autosaveTimer = nil
+        storage.clearCrashCheckpoint()
         if isLiveStreaming {
             stopLiveStream()
         }
