@@ -24,6 +24,7 @@ jobs:
 
       - name: Compile Both iOS Apps directly
         run: |
+          set -o pipefail
           # 1. Biên dịch App Quét Hiện Trường (HueHeritageScanner)
           mkdir -p Payload/HueHeritageScanner.app
           xcrun -sdk iphoneos swiftc \
@@ -53,7 +54,7 @@ jobs:
                 ScanResultViewer.swift \
                 ScansLibraryView.swift \
                 ContentView.swift \
-                -o Payload/HueHeritageScanner.app/HueHeritageScanner
+                -o Payload/HueHeritageScanner.app/HueHeritageScanner 2>&1 | tee build_error.log
           
           cp Info.plist Payload/HueHeritageScanner.app/Info.plist
           cp AppIcon*.png Payload/HueHeritageScanner.app/ 2>/dev/null || true
@@ -87,6 +88,16 @@ jobs:
           zip -r HueHeritageAR.ipa Payload
           rm -rf Payload
           echo "✅ Đã đóng gói thành công HueHeritageAR.ipa!"
+
+      - name: Publish Build Log on Failure
+        if: failure()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-log
+          name: "Latest Build Error Log"
+          files: build_error.log
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload IPAs Artifact
         uses: actions/upload-artifact@v4
