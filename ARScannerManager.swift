@@ -276,7 +276,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         guard !meshList.isEmpty else { return }
 
         let thinMode = sensorEyeMode || scanMode == .livestreamPC
-        let streamingNow = isLiveStreaming && (scanMode == .livestreamPC || scanConfig.streamToPCWhileScanning)
+        let streamingNow = isLiveStreaming && (scanMode != .livestreamPC && scanConfig.streamToPCWhileScanning)
 
         let now = Date().timeIntervalSince1970
         var shouldSampleColors = false
@@ -990,6 +990,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     }
 
     private func enqueueExistingAnchorsToPC() {
+        guard scanMode != .livestreamPC else { return }
         meshQueue.async { [weak self] in
             guard let self = self, self.isLiveStreaming, self.sensorEyeMode else { return }
             let anchors = self.allMeshAnchors.values.sorted { $0.identifier.uuidString < $1.identifier.uuidString }
