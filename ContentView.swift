@@ -12,8 +12,8 @@ struct ARViewContainer: UIViewRepresentable {
         arView.delegate = manager
         arView.session.delegate = manager
 
-        // Chỉ hiển thị wireframe trên điện thoại khi tắt chế độ Camera Quét PC
-        arView.debugOptions = manager.sensorEyeMode ? [] : [.showWireframe]
+        let showWire = manager.isRecording && (manager.scanMode == .lidar || manager.scanMode == .lidarAdvanced)
+        arView.debugOptions = showWire ? [.showWireframe] : []
 
         #if !targetEnvironment(simulator)
         manager.arView = arView
@@ -24,32 +24,47 @@ struct ARViewContainer: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: ARSCNView, context: Context) {
-        let expected: ARSCNDebugOptions = manager.sensorEyeMode ? [] : [.showWireframe]
+        let showWire = manager.isRecording && (manager.scanMode == .lidar || manager.scanMode == .lidarAdvanced)
+        let expected: ARSCNDebugOptions = showWire ? [.showWireframe] : []
         if uiView.debugOptions != expected {
             uiView.debugOptions = expected
         }
     }
 }
 
-private enum ActiveSheet: Int, Identifiable {
+private enum ActiveModal: Identifiable {
+    case library
+    case viewer(ScanRecord)
     case settings
     case qrScanner
 
-    var id: Int { rawValue }
+    var id: String {
+        switch self {
+        case .library: return "library"
+        case .viewer(let rec): return "viewer_\(rec.id.uuidString)"
+        case .settings: return "settings"
+        case .qrScanner: return "qrScanner"
+        }
+    }
 }
 
 struct ContentView: View {
     @StateObject private var scanner = ARScannerManager()
+    @StateObject private var storage = ScanStorageManager.shared
+
     @AppStorage("serverIP") private var serverIP: String = "192.168.137.1"
     @AppStorage("serverPort") private var serverPort: Int = 18080
 
-    @State private var activeSheet: ActiveSheet? = nil
-    @State private var pendingQRTransition = false
-    @State private var presentedSheetWasQR = false
-    @State private var pendingAutoConnectTarget: QRConnectionTarget? = nil
+    @State private var activeModal: ActiveModal? = nil
+    @State private var showModeMenu = false
+    @State private var showQuickTunePanel = false
+    @State private var isExpandedView = true
+    @State private var showHelpAlert = false
+    @State private var isSavingScan = false
 
-    @State private var statusToast: String = ""
-    @State private var showToast = false
+    @State private var pendingQRTransition = false
+    @State private var pendingAutoConnectTarget: QRConnectionTarget? = nil
+    @State private var statusToast: String? = nil
 
     private var validServerPort: UInt16 {
         (1...65535).contains(serverPort) ? UInt16(serverPort) : 18080
@@ -57,595 +72,561 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            // 1. CẢM BIẾN CAMERA & 3D WIREFRAME MESH (NỀN ĐEN PHỦ TOÀN BỘ MẶT KÍNH)
             Color.black.edgesIgnoringSafeArea(.all)
 
-            ARViewContainer(manager: scanner)
-                .edgesIgnoringSafeArea(.all)
+            if scanner.scanMode == .roomPlan {
+                RoomPlanScreenView(
+                    storage: storage,
+                    onOpenScans: { activeModal = .library },
+                    onOpenModeMenu: { withAnimation(.spring(response: 0.25)) { showModeMenu.toggle() } },
+                    onSaved: { record in
+                        activeModal = .viewer(record)
+                    }
+                )
+            } else if scanner.scanMode == .photos {
+                PhotoCaptureView(
+                    storage: storage,
+                    onCancel: { scanner.setScanMode(.lidar) },
+                    onSaved: { record in
+                        scanner.setScanMode(.lidar)
+                        activeModal = .viewer(record)
+                    }
+                )
+            } else {
+                mainLiDARCameraView
+            }
 
-            // 2. GIAO DIỆN ĐIỀU KHIỂN NẰM TRỌN TRONG 2 DẢI ĐEN TRÊN VÀ DƯỚI
-            VStack(spacing: 0) {
-                // ==============================================================
-                // A. THANH TIÊU ĐỀ TRÊN CÙNG (DƯỚI TAI THỎ / DYNAMIC ISLAND)
-                // ==============================================================
-                VStack(spacing: 4) {
-                    HStack(spacing: 8) {
-                        // Logo & Nhãn Dự Án
-                        HStack(spacing: 6) {
-                            Text("🏛️")
-                                .font(.system(size: 18))
-
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("DIGITAL TWIN")
-                                    .font(.system(size: 9, weight: .black, design: .rounded))
-                                    .foregroundColor(.orange)
-                                Text("HUẾ HERITAGE")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundColor(.white)
-                            }
-                            .fixedSize()
-
-                            if scanner.sensorEyeMode {
-                                Text("CAM → PC")
-                                    .font(.system(size: 8, weight: .black, design: .monospaced))
-                                    .foregroundColor(.cyan)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(Color.cyan.opacity(0.18))
-                                    .cornerRadius(4)
-                            }
-
-                            if scanner.isLiveStreaming {
-                                HStack(spacing: 3) {
-                                    Circle().fill(Color.red).frame(width: 5, height: 5)
-                                    Text("LIVE")
-                                        .font(.system(size: 8, weight: .black))
-                                        .foregroundColor(.red)
-                                }
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Color.red.opacity(0.25))
-                                .cornerRadius(4)
-                            }
-
-                            // Trạng thái TCP ngắn gọn
-                            HStack(spacing: 3) {
-                                Circle()
-                                    .fill(scanner.isConnectedToLaptop ? Color.green : Color.gray)
-                                    .frame(width: 5, height: 5)
-                                Text(scanner.isConnectedToLaptop ? "TCP :\(validServerPort)" : "OFFLINE")
-                                    .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                    .foregroundColor(scanner.isConnectedToLaptop ? .green : .gray)
-                            }
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Color.white.opacity(0.1))
-                            .cornerRadius(4)
+            if showModeMenu {
+                Color.black.opacity(0.01)
+                    .edgesIgnoringSafeArea(.all)
+                    .onTapGesture {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            showModeMenu = false
                         }
+                    }
 
+                VStack {
+                    Spacer()
+                    HStack {
                         Spacer()
-
-                        // Các nút chức năng: Quét QR, Flash, Reset, Settings
-                        HStack(spacing: 6) {
-                            // Nút Quét QR kết nối nhanh PC
-                            Button(action: {
-                                openQRScannerDirectly()
-                            }) {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "qrcode.viewfinder")
-                                        .font(.system(size: 13, weight: .bold))
-                                    Text("QR")
-                                        .font(.system(size: 11, weight: .black))
-                                }
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 9)
-                                .frame(height: 32)
-                                .background(Color(red: 0.0, green: 0.384, blue: 0.255))
-                                .cornerRadius(16)
-                            }
-
-                            // Nút Đèn Flash
-                            Button(action: { scanner.toggleTorch() }) {
-                                Image(systemName: scanner.isTorchOn ? "flashlight.on.fill" : "flashlight.off.fill")
-                                    .font(.system(size: 13, weight: .bold))
-                                    .foregroundColor(scanner.isTorchOn ? .yellow : .white)
-                                    .frame(width: 32, height: 32)
-                                    .background(scanner.isTorchOn ? Color.yellow.opacity(0.3) : Color.white.opacity(0.2))
-                                    .clipShape(Circle())
-                            }
-
-                            // Nút Làm Mới (Reset)
-                            Button(action: {
-                                scanner.resetScan()
-                                showNotification("Đã làm mới phiên quét")
-                            }) {
-                                Image(systemName: "arrow.counterclockwise")
-                                    .font(.system(size: 13, weight: .bold))
-                                    .foregroundColor(.white)
-                                    .frame(width: 32, height: 32)
-                                    .background(Color.white.opacity(0.2))
-                                    .clipShape(Circle())
-                            }
-
-                            // Nút Cài Đặt (Settings)
-                            Button(action: {
-                                presentedSheetWasQR = false
-                                activeSheet = .settings
-                            }) {
-                                Image(systemName: "gearshape.fill")
-                                    .font(.system(size: 13))
-                                    .foregroundColor(.white)
-                                    .frame(width: 32, height: 32)
-                                    .background(Color.white.opacity(0.2))
-                                    .clipShape(Circle())
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 4)
-
-                    // Cảnh báo hệ thống / ARKit (nếu thiết bị không có LiDAR hoặc bị gián đoạn)
-                    if let statusMsg = scanner.statusMessage {
-                        HStack(spacing: 4) {
-                            Image(systemName: "exclamationmark.circle.fill")
-                                .foregroundColor(.yellow)
-                                .font(.system(size: 10))
-                            Text(statusMsg)
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundColor(.white)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 3)
-                        .background(Color.orange.opacity(0.9))
-                        .cornerRadius(8)
-                        .padding(.top, 2)
-                    }
-
-                    // Cảnh báo vùng thưa điểm
-                    if scanner.missingAreaCount > 0 && scanner.highlightMissing {
-                        HStack(spacing: 4) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundColor(.yellow)
-                                .font(.system(size: 10))
-                            Text("Phát hiện \(scanner.missingAreaCount) vùng thưa điểm (Đang đánh dấu ĐỎ)")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundColor(.white)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 3)
-                        .background(Color.red.opacity(0.9))
-                        .cornerRadius(8)
-                        .padding(.top, 2)
+                        scanModePopupMenu
+                            .padding(.trailing, 18)
+                            .padding(.bottom, 108)
                     }
                 }
-                .padding(.bottom, 4)
+            }
 
-                // ==============================================================
-                // B. KHUNG HÌNH CAMERA Ở GIỮA (HOÀN TOÀN SẠCH SẼ)
-                // ==============================================================
-                Spacer()
+            if isSavingScan {
+                Color.black.opacity(0.55).edgesIgnoringSafeArea(.all)
+                ProgressView("Đang xử lý & lưu bản quét...")
+                    .padding(20)
+                    .background(Color(UIColor.secondarySystemBackground))
+                    .cornerRadius(14)
+            }
 
-                // Toast thông báo ngắn nổi nhẹ (nếu có)
-                if showToast {
-                    Text(statusToast)
-                        .font(.system(size: 11, weight: .bold))
+            if let toast = statusToast {
+                VStack {
+                    Spacer()
+                    Text(toast)
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(.white)
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
-                        .background(Color.black.opacity(0.85))
-                        .cornerRadius(14)
-                        .padding(.bottom, 6)
-                        .transition(.scale.combined(with: .opacity))
+                        .padding(.vertical, 10)
+                        .background(Color.black.opacity(0.84))
+                        .cornerRadius(20)
+                        .padding(.bottom, 120)
                 }
-
-                // ==============================================================
-                // C. BẢNG ĐIỀU KHIỂN DƯỚI CÙNG
-                // ==============================================================
-                VStack(spacing: 6) {
-                    // Dòng chỉ số kỹ thuật HBIM thu gọn + địa chỉ đích TCP
-                    HStack {
-                        HStack(spacing: 4) {
-                            Circle().fill(Color.green).frame(width: 5, height: 5)
-                            Text("ĐIỂM: \(scanner.vertexCount.formatted())")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundColor(.white)
-                        }
-                        Spacer()
-                        HStack(spacing: 4) {
-                            Circle().fill(Color.yellow).frame(width: 5, height: 5)
-                            Text("LƯỚI: \(scanner.faceCount.formatted())")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundColor(.white)
-                        }
-                        Spacer()
-                        if scanner.sensorEyeMode {
-                            Text("GỬI PC: \(scanner.sentChunkCount)")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundColor(.cyan)
-                        } else {
-                            Text("HBIM: ±\(String(format: "%.1f", scanner.accuracyErrorMM))mm")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(scanner.accuracyErrorMM <= 1.5 ? .green : .orange)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 4)
-                    .background(Color.white.opacity(0.12))
-                    .cornerRadius(6)
-
-                    // 4 Phím chức năng lớn
-                    HStack(spacing: 8) {
-                        // Nút Tạm Dừng / Bắt Đầu
-                        Button(action: {
-                            if scanner.isScanning {
-                                scanner.stopSession()
-                            } else {
-                                scanner.startSession()
-                            }
-                        }) {
-                            HStack(spacing: 4) {
-                                Image(systemName: scanner.isScanning ? "pause.fill" : "play.fill")
-                                Text(scanner.isScanning ? "Tạm Dừng" : "Bắt Đầu")
-                            }
-                            .font(.system(size: 11, weight: .bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(scanner.isScanning ? Color.orange : Color.blue)
-                            .foregroundColor(.white)
-                            .cornerRadius(8)
-                        }
-
-                        // Nút Đồng Bộ tức thời qua TCP 18080
-                        Button(action: {
-                            scanner.uploadToServer(serverIP: serverIP, port: validServerPort) { _, msg in
-                                showNotification(msg)
-                            }
-                        }) {
-                            HStack(spacing: 4) {
-                                if scanner.isUploading {
-                                    ProgressView().progressViewStyle(CircularProgressViewStyle(tint: .white))
-                                } else {
-                                    Image(systemName: "arrow.triangle.2.circlepath")
-                                    Text("Đồng Bộ")
-                                }
-                            }
-                            .font(.system(size: 11, weight: .bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(Color.green)
-                            .foregroundColor(.white)
-                            .cornerRadius(8)
-                        }
-                        .disabled(scanner.isUploading || scanner.vertexCount == 0)
-
-                        // Nút Live Stream Trực Tiếp qua TCP HUE1
-                        Button(action: {
-                            scanner.toggleLiveStream(serverIP: serverIP, port: validServerPort)
-                            showNotification(
-                                scanner.isLiveStreaming
-                                    ? "Đang truyền trực tiếp HUE1 tới \(serverIP):\(validServerPort)"
-                                    : "Đã tắt truyền trực tiếp"
-                            )
-                        }) {
-                            Image(systemName: scanner.isLiveStreaming ? "antenna.radiowaves.left.and.right" : "dot.radiowaves.left.and.right")
-                                .font(.system(size: 14, weight: .bold))
-                                .frame(width: 44, height: 38)
-                                .background(scanner.isLiveStreaming ? Color.red : Color.white.opacity(0.2))
-                                .foregroundColor(.white)
-                                .cornerRadius(8)
-                        }
-
-                        // Nút Chia Sẻ File PLY
-                        Button(action: {
-                            scanner.sharePLYFile()
-                        }) {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.system(size: 14, weight: .bold))
-                                .frame(width: 44, height: 38)
-                                .background(Color.white.opacity(0.2))
-                                .foregroundColor(.white)
-                                .cornerRadius(8)
-                        }
-                        .disabled(scanner.vertexCount == 0)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 4)
-                .padding(.bottom, 4)
             }
         }
-        .sheet(item: $activeSheet, onDismiss: handleSheetDismiss) { sheet in
-            switch sheet {
+        .fullScreenCover(item: $activeModal, onDismiss: {
+            handleModalDismiss()
+        }) { modal in
+            switch modal {
+            case .library:
+                ScansLibraryView(
+                    storage: storage,
+                    scanner: scanner,
+                    onSelectScan: { rec in
+                        activeModal = .viewer(rec)
+                    },
+                    onOpenSettings: {
+                        activeModal = .settings
+                    },
+                    onOpenPCLiveSetup: {
+                        scanner.setScanMode(.livestreamPC)
+                        activeModal = .settings
+                    },
+                    onClose: {
+                        activeModal = nil
+                    }
+                )
+            case .viewer(let rec):
+                ScanResultViewer(
+                    record: rec,
+                    storage: storage,
+                    scanner: scanner,
+                    onClose: {
+                        activeModal = .library
+                    }
+                )
             case .settings:
-                SettingsSheet(
+                ScannerSettingsSheet(
                     scanner: scanner,
                     serverIP: $serverIP,
                     serverPort: $serverPort,
-                    onRequestQRScan: {
+                    onOpenQR: {
                         pendingQRTransition = true
-                        activeSheet = nil
+                        activeModal = nil
                     },
-                    onDismiss: {
-                        activeSheet = nil
+                    onClose: {
+                        activeModal = nil
                     }
                 )
             case .qrScanner:
                 QRScannerView(
-                    onCodeScanned: { target in
-                        serverIP = target.host
+                    onScanned: { target in
+                        serverIP = target.ip
                         serverPort = Int(target.port)
                         pendingAutoConnectTarget = target
-                        activeSheet = nil
+                        activeModal = nil
                     },
                     onCancel: {
-                        activeSheet = nil
+                        activeModal = nil
                     }
                 )
             }
         }
+        .alert(scanner.scanMode.displayName, isPresented: $showHelpAlert) {
+            Button("Đóng", role: .cancel) {}
+        } message: {
+            Text(scanner.scanMode.helpDescription)
+        }
     }
 
-    private func openQRScannerDirectly() {
-        scanner.pauseForQR()
-        presentedSheetWasQR = true
-        activeSheet = .qrScanner
+    // MARK: - Main AR / LiDAR Camera View (Screenshots 6-10)
+
+    private var mainLiDARCameraView: some View {
+        ZStack {
+            ARViewContainer(manager: scanner)
+                .cornerRadius(isExpandedView ? 0 : 14)
+                .padding(.vertical, isExpandedView ? 0 : 90)
+                .edgesIgnoringSafeArea(.all)
+
+            VStack(spacing: 0) {
+                // Top Bar
+                HStack(spacing: 12) {
+                    Button(action: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isExpandedView.toggle()
+                        }
+                    }) {
+                        Image(systemName: isExpandedView
+                              ? "arrow.down.right.and.arrow.up.left"
+                              : "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 40, height: 40)
+                            .background(Color.black.opacity(0.35))
+                            .clipShape(Circle())
+                    }
+
+                    if scanner.scanMode == .lidarAdvanced || scanner.scanMode == .pointCloud || scanner.scanMode == .livestreamPC {
+                        Button(action: {
+                            withAnimation(.spring(response: 0.25)) {
+                                showQuickTunePanel.toggle()
+                            }
+                        }) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(showQuickTunePanel ? .yellow : .white)
+                                .frame(width: 40, height: 40)
+                                .background(Color.black.opacity(0.45))
+                                .clipShape(Circle())
+                        }
+                    }
+
+                    Spacer()
+
+                    // Livestream PC Pill
+                    if scanner.scanMode == .livestreamPC || scanner.scanConfig.streamToPCWhileScanning {
+                        Button(action: { activeModal = .settings }) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(scanner.isConnectedToLaptop ? Color.green : Color.orange)
+                                    .frame(width: 7, height: 7)
+                                Text(scanner.isConnectedToLaptop ? "PC :\(validServerPort)" : "PC OFFLINE")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.white)
+                                Image(systemName: "qrcode.viewfinder")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.cyan)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.60))
+                            .cornerRadius(16)
+                        }
+                    }
+
+                    Spacer()
+
+                    Button(action: { showHelpAlert = true }) {
+                        Image(systemName: "questionmark")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 40, height: 40)
+                            .background(Color.black.opacity(0.35))
+                            .clipShape(Circle())
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 52)
+
+                // Quick Tune Panel (Confidence, Resolution, Range, Stream PC)
+                if showQuickTunePanel {
+                    quickTuneOverlay
+                        .padding(.horizontal, 16)
+                        .padding(.top, 10)
+                }
+
+                // Live Recording Stats
+                if scanner.isRecording {
+                    HStack(spacing: 10) {
+                        Circle().fill(Color.red).frame(width: 8, height: 8)
+                        if scanner.scanMode == .pointCloud || scanner.scanMode == .livestreamPC {
+                            Text("\(scanner.rawPointCount / 1000)k pts")
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        } else {
+                            Text("\(scanner.vertexCount / 1000)k verts")
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        }
+                        if scanner.isLiveStreaming {
+                            Text("• LIVE PC (\(scanner.sentChunkCount) pkts)")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundColor(.cyan)
+                        }
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.65))
+                    .cornerRadius(14)
+                    .padding(.top, 10)
+                }
+
+                Spacer()
+
+                // Bottom Bar matching Screenshots 6-10
+                HStack {
+                    Button(action: {
+                        showModeMenu = false
+                        activeModal = .library
+                    }) {
+                        Text("SCANS")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 11)
+                            .background(Color(red: 0.0, green: 0.48, blue: 1.0))
+                            .cornerRadius(22)
+                    }
+                    .disabled(scanner.isRecording)
+                    .opacity(scanner.isRecording ? 0.5 : 1.0)
+
+                    Spacer()
+
+                    Button(action: handleRecordTap) {
+                        ZStack {
+                            Circle()
+                                .stroke(Color.white, lineWidth: 4)
+                                .frame(width: 72, height: 72)
+
+                            if scanner.isRecording {
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(Color.red)
+                                    .frame(width: 28, height: 28)
+                            } else {
+                                Circle()
+                                    .fill(Color(red: 1.0, green: 0.16, blue: 0.22))
+                                    .frame(width: 58, height: 58)
+                            }
+                        }
+                    }
+
+                    Spacer()
+
+                    Button(action: {
+                        withAnimation(.spring(response: 0.25)) {
+                            showModeMenu.toggle()
+                        }
+                    }) {
+                        HStack(spacing: 5) {
+                            if scanner.scanMode == .lidar || scanner.scanMode == .lidarAdvanced {
+                                Image(systemName: "arrowtriangle.up.fill")
+                                    .font(.system(size: 7))
+                            }
+                            Text(scanner.scanMode.pillTitle)
+                                .font(.system(size: 13, weight: .bold))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                        .background(Color(white: 0.35, opacity: 0.85))
+                        .cornerRadius(22)
+                    }
+                    .disabled(scanner.isRecording)
+                    .opacity(scanner.isRecording ? 0.5 : 1.0)
+                }
+                .padding(.horizontal, 22)
+                .padding(.bottom, 32)
+            }
+        }
     }
 
-    private func handleSheetDismiss() {
+    // MARK: - Scan Mode Popup Menu (Screenshots 7 & 8)
+
+    private var scanModePopupMenu: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Scan Mode")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(Color(white: 0.72))
+                Spacer()
+                Button("Help") {
+                    showModeMenu = false
+                    showHelpAlert = true
+                }
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(Color(red: 0.10, green: 0.56, blue: 1.0))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Divider().background(Color.white.opacity(0.15))
+
+            ForEach(ScanMode.allCases) { mode in
+                let isSelected = (scanner.scanMode == mode)
+                Button(action: {
+                    scanner.setScanMode(mode)
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        showModeMenu = false
+                    }
+                    if mode == .lidarAdvanced || mode == .pointCloud || mode == .livestreamPC {
+                        showQuickTunePanel = true
+                    } else {
+                        showQuickTunePanel = false
+                    }
+                }) {
+                    HStack(spacing: 12) {
+                        Image(systemName: mode.iconName)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(isSelected ? .white : mode.iconColor)
+                            .frame(width: 24)
+
+                        Text(mode.displayName)
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundColor(.white)
+
+                        Spacer()
+
+                        if mode == .livestreamPC {
+                            Text("PC")
+                                .font(.system(size: 10, weight: .black, design: .monospaced))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.cyan)
+                                .cornerRadius(4)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .background(isSelected ? Color(red: 0.04, green: 0.52, blue: 1.0) : Color.clear)
+                }
+
+                if mode != ScanMode.allCases.last {
+                    Divider().background(Color.white.opacity(0.12))
+                }
+            }
+        }
+        .frame(width: 246)
+        .background(Color(white: 0.18, opacity: 0.96))
+        .cornerRadius(14)
+        .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+    }
+
+    // MARK: - Quick Tune Overlay (Confidence, Resolution, Range)
+
+    private var quickTuneOverlay: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Confidence")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.85))
+                    .frame(width: 72, alignment: .leading)
+                Picker("", selection: $scanner.scanConfig.confidence) {
+                    ForEach(ScanConfidence.allCases) { c in
+                        Text(c.label).tag(c)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            HStack {
+                Text("Resolution")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.85))
+                    .frame(width: 72, alignment: .leading)
+                Picker("", selection: $scanner.scanConfig.resolution) {
+                    ForEach(ScanResolution.allCases) { r in
+                        Text(r.label).tag(r)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            HStack {
+                Text("Range \(String(format: "%.1fm", scanner.scanConfig.maxRangeMeters))")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.85))
+                    .frame(width: 72, alignment: .leading)
+                Slider(value: $scanner.scanConfig.maxRangeMeters, in: 0.5...5.0, step: 0.5)
+                    .accentColor(.cyan)
+            }
+
+            Toggle("Truyền trực tiếp sang PC (Livestream 3D)", isOn: $scanner.scanConfig.streamToPCWhileScanning)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.cyan)
+                .tint(.cyan)
+        }
+        .padding(12)
+        .background(Color.black.opacity(0.75))
+        .cornerRadius(12)
+    }
+
+    // MARK: - Actions
+
+    private func handleRecordTap() {
+        if scanner.isRecording {
+            isSavingScan = true
+            scanner.stopRecordingAndSave(storage: storage) { record in
+                isSavingScan = false
+                if let rec = record {
+                    activeModal = .viewer(rec)
+                } else {
+                    showToast("Chưa thu được điểm 3D nào, hãy quét chậm hơn")
+                }
+            }
+        } else {
+            scanner.startRecording(serverIP: serverIP, port: validServerPort)
+        }
+    }
+
+    private func handleModalDismiss() {
         if pendingQRTransition {
             pendingQRTransition = false
             scanner.pauseForQR()
-            DispatchQueue.main.async {
-                presentedSheetWasQR = true
-                activeSheet = .qrScanner
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                activeModal = .qrScanner
             }
             return
         }
 
-        if presentedSheetWasQR {
-            presentedSheetWasQR = false
-            scanner.resumeAfterQR()
-        }
-
         if let target = pendingAutoConnectTarget {
             pendingAutoConnectTarget = nil
-            scanner.connectAndStartStream(serverIP: target.host, port: target.port)
-            showNotification("Đã quét QR: \(target.host):\(target.port) — Đang kết nối Live Stream")
+            scanner.resumeAfterQR()
+            scanner.setScanMode(.livestreamPC)
+            scanner.connectAndStartStream(serverIP: target.ip, port: target.port)
+            showToast("Đã kết nối Livestream PC \(target.ip):\(target.port)")
+            return
+        }
+
+        if !scanner.isScanning && scanner.scanMode != .roomPlan && scanner.scanMode != .photos {
+            scanner.resumeAfterQR()
         }
     }
 
-    private func showNotification(_ text: String) {
-        statusToast = text
-        withAnimation { showToast = true }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) {
-            withAnimation { showToast = false }
+    private func showToast(_ msg: String) {
+        statusToast = msg
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) {
+            if statusToast == msg { statusToast = nil }
         }
     }
 }
 
-// MARK: - Màn hình Cài Đặt Kết Nối Mạng TCP & Quét QR (Cổng mặc định 18080)
+// MARK: - Settings & PC Livestream Setup Sheet
 
-struct SettingsSheet: View {
+struct ScannerSettingsSheet: View {
     @ObservedObject var scanner: ARScannerManager
     @Binding var serverIP: String
     @Binding var serverPort: Int
-    var onRequestQRScan: () -> Void
-    var onDismiss: () -> Void
+    var onOpenQR: () -> Void
+    var onClose: () -> Void
 
-    @State private var portInput: String = ""
-    @State private var portValidationError: String? = nil
-    @State private var testing = false
-    @State private var testResult = ""
-
-    private var validatedPort: UInt16 {
-        (1...65535).contains(serverPort) ? UInt16(serverPort) : 18080
-    }
+    @State private var testResult: String? = nil
 
     var body: some View {
         NavigationView {
             Form {
-                Section(header: Text("Kết nối Live Stream PC (TCP 18080)")) {
-                    Button(action: onRequestQRScan) {
-                        HStack {
-                            Image(systemName: "qrcode.viewfinder")
-                                .font(.system(size: 16, weight: .bold))
-                            Text("Quét mã QR từ PC (hue1://)")
-                                .font(.system(size: 14, weight: .bold))
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12))
-                        }
-                        .foregroundColor(.white)
-                        .padding(.vertical, 10)
-                        .padding(.horizontal, 12)
-                        .background(Color(red: 0.0, green: 0.384, blue: 0.255))
-                        .cornerRadius(8)
-                    }
-                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Chọn nhanh địa chỉ mạng:")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-
-                        HStack(spacing: 6) {
-                            Button("Hotspot PC\n192.168.137.1") {
-                                serverIP = "192.168.137.1"
-                                applyPort("18080")
-                            }
-                            .font(.system(size: 11, weight: .semibold))
-                            .buttonStyle(.borderedProminent)
-                            .tint(serverIP == "192.168.137.1" ? .green : .gray)
-
-                            Button("Hotspot iPhone\n172.20.10.2") {
-                                serverIP = "172.20.10.2"
-                                applyPort("18080")
-                            }
-                            .font(.system(size: 11, weight: .semibold))
-                            .buttonStyle(.borderedProminent)
-                            .tint(serverIP == "172.20.10.2" ? .blue : .gray)
-
-                            Button("LAN\n192.168.1.29") {
-                                serverIP = "192.168.1.29"
-                                applyPort("18080")
-                            }
-                            .font(.system(size: 11, weight: .semibold))
-                            .buttonStyle(.borderedProminent)
-                            .tint(serverIP == "192.168.1.29" ? .teal : .gray)
-                        }
-                    }
-                    .padding(.vertical, 4)
-
+                Section(header: Text("Livestream Scan 3D (Kết nối Máy tính PC)")) {
                     HStack {
-                        Text("IP")
-                            .foregroundColor(.secondary)
-                            .frame(width: 44, alignment: .leading)
+                        Text("IP Máy tính")
+                        Spacer()
                         TextField("192.168.137.1", text: $serverIP)
+                            .multilineTextAlignment(.trailing)
                             .keyboardType(.numbersAndPunctuation)
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                            .font(.system(.body, design: .monospaced))
                     }
-
                     HStack {
-                        Text("Port")
-                            .foregroundColor(.secondary)
-                            .frame(width: 44, alignment: .leading)
-                        TextField("18080", text: $portInput)
+                        Text("Cổng TCP (HUE1)")
+                        Spacer()
+                        TextField("18080", value: $serverPort, formatter: NumberFormatter())
+                            .multilineTextAlignment(.trailing)
                             .keyboardType(.numberPad)
-                            .font(.system(.body, design: .monospaced))
-                            .onChange(of: portInput) { newVal in
-                                applyPort(newVal)
-                            }
                     }
-
-                    if let portErr = portValidationError {
-                        Text(portErr)
-                            .font(.system(size: 11))
-                            .foregroundColor(.red)
+                    Button(action: onOpenQR) {
+                        Label("Quét mã QR từ lidar_mesh_studio", systemImage: "qrcode.viewfinder")
+                            .foregroundColor(.blue)
                     }
-
                     Button(action: {
-                        testing = true
-                        testResult = "Đang kiểm tra kết nối TCP tới \(serverIP):\(validatedPort)..."
-                        scanner.testConnection(serverIP: serverIP, port: validatedPort) { _, msg in
-                            testing = false
+                        let p = UInt16((1...65535).contains(serverPort) ? serverPort : 18080)
+                        scanner.testConnection(serverIP: serverIP, port: p) { _, msg in
                             testResult = msg
                         }
                     }) {
-                        HStack {
-                            if testing {
-                                ProgressView()
-                                    .padding(.trailing, 4)
-                            }
-                            Text("Kiểm tra kết nối TCP tới Laptop")
+                        Label("Kiểm tra kết nối TCP", systemImage: "antenna.radiowaves.left.and.right")
+                    }
+                    if let res = testResult {
+                        Text(res).font(.caption).foregroundColor(.secondary)
+                    }
+                    Toggle("Tự động Livestream PC khi quét", isOn: $scanner.scanConfig.streamToPCWhileScanning)
+                }
+
+                Section(header: Text("Tùy chỉnh LiDAR & Point Cloud")) {
+                    Picker("Confidence", selection: $scanner.scanConfig.confidence) {
+                        ForEach(ScanConfidence.allCases) { c in
+                            Text(c.label).tag(c)
                         }
                     }
-
-                    if !testResult.isEmpty {
-                        Text(testResult)
-                            .font(.system(size: 12))
-                            .foregroundColor(scanner.isConnectedToLaptop ? .green : .red)
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("💡 Mobile Hotspot từ Laptop Windows: Bật Mobile Hotspot trên Windows -> iPhone bắt Wi-Fi của Laptop -> Quét QR trên LiDAR Mesh Studio (IP mặc định 192.168.137.1, cổng 18080).")
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                        Text("💡 Wi-Fi LAN / Hotspot iPhone: Đảm bảo iPhone và Laptop dùng chung mạng, không bật VPN hoặc mạng 4G riêng.")
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                    }
-                    .padding(.top, 4)
-                }
-
-                Section(header: Text("Tùy chọn Khảo sát 3D Di tích")) {
-                    Toggle("Chế độ Camera Quét (PC ghép Mesh & Point)", isOn: $scanner.sensorEyeMode)
-                    if scanner.sensorEyeMode {
-                        Text("iPhone chỉ thu cảm biến LiDAR & màu rồi truyền thô sang máy tính để PC xử lý ghép lưới và lọc điểm.")
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                    }
-                    Toggle("Cảnh báo vùng thưa điểm (Đỏ)", isOn: $scanner.highlightMissing)
-                    Toggle("Lọc mượt nhiễu LiDAR (Smoothing)", isOn: $scanner.enableSmoothing)
-                    Toggle("Tự động đồng bộ liên tục", isOn: $scanner.autoSyncEnabled)
-                }
-
-                Section(header: Text("Hiệu chuẩn Tỷ lệ Đo đạc Thực tế (Scale Calibration)")) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Hệ số co dãn:")
-                                .font(.subheadline)
-                            Spacer()
-                            Text(String(format: "%.4f x (%.1f%%)", scanner.scaleMultiplier, (scanner.scaleMultiplier - 1.0) * 100))
-                                .font(.system(.subheadline, design: .monospaced))
-                                .bold()
-                                .foregroundColor(scanner.scaleMultiplier == 1.0 ? .secondary : .green)
-                        }
-
-                        Text("Khắc phục sai số cảm biến LiDAR (ví dụ viên gạch thực tế 60cm nhưng quét ra 51cm → chọn hệ số 1.1765x).")
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-
-                        HStack(spacing: 8) {
-                            Button("Chuẩn 1.0x") {
-                                scanner.setScaleMultiplier(1.0)
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(scanner.scaleMultiplier == 1.0 ? .blue : .gray)
-
-                            Button("Gạch 60cm / 51cm (1.1765x)") {
-                                scanner.setScaleMultiplier(0.600 / 0.510)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(abs(scanner.scaleMultiplier - (0.600 / 0.510)) < 0.01 ? .green : .gray)
+                    Picker("Resolution", selection: $scanner.scanConfig.resolution) {
+                        ForEach(ScanResolution.allCases) { r in
+                            Text(r.label).tag(r)
                         }
                     }
-                    .padding(.vertical, 4)
+                    VStack(alignment: .leading) {
+                        Text("Max Range: \(String(format: "%.1f m", scanner.scanConfig.maxRangeMeters))")
+                        Slider(value: $scanner.scanConfig.maxRangeMeters, in: 0.5...5.0, step: 0.5)
+                    }
+                    Toggle("Làm mượt lưới (Smoothing)", isOn: $scanner.scanConfig.enableSmoothing)
                 }
 
-                Section(header: Text("Thông tin Ứng dụng")) {
-                    HStack {
-                        Text("Dự án")
-                        Spacer()
-                        Text("HBIM Cố Đô Huế")
-                            .foregroundColor(.secondary)
-                    }
-                    HStack {
-                        Text("Giao thức")
-                        Spacer()
-                        Text("TCP HUE1 :\(validatedPort)")
-                            .font(.system(.body, design: .monospaced))
-                            .foregroundColor(.secondary)
-                    }
-                    HStack {
-                        Text("Phiên bản")
-                        Spacer()
-                        Text("v3.1 - Camera Eye -> PC Fusion")
-                            .foregroundColor(.secondary)
-                    }
+                Section(header: Text("Định dạng xuất miễn phí")) {
+                    Text("PLY, OBJ, STL, USDZ, GLB, LAS, E57, XYZ")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
                 }
             }
-            .navigationBarTitle("Cài Đặt", displayMode: .inline)
-            .navigationBarItems(trailing: Button("Xong") { onDismiss() })
-            .onAppear {
-                let initialPort = (1...65535).contains(serverPort) ? serverPort : 18080
-                serverPort = initialPort
-                portInput = String(initialPort)
-            }
-        }
-    }
-
-    private func applyPort(_ raw: String) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let p = Int(trimmed), (1...65535).contains(p) {
-            serverPort = p
-            portValidationError = nil
-            if portInput != trimmed {
-                portInput = trimmed
-            }
-        } else {
-            portValidationError = "Cổng phải nằm trong khoảng 1–65535 (đang dùng mặc định \(validatedPort))."
+            .navigationTitle("Cài đặt Scanner")
+            .navigationBarItems(trailing: Button("Xong") { onClose() })
         }
     }
 }

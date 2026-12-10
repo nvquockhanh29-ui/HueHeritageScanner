@@ -9,6 +9,11 @@ import CoreVideo
 import UIKit
 
 class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNViewDelegate {
+    @Published var scanMode: ScanMode = .lidar
+    @Published var scanConfig = ScanConfig()
+    @Published var isRecording = false
+    @Published var rawPointCount = 0
+
     @Published var isScanning = false
     @Published var vertexCount = 0
     @Published var faceCount = 0
@@ -36,6 +41,12 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     private var anchorColors: [UUID: [UInt8]] = [:]
     private var meshNodes: [UUID: SCNNode] = [:]
     private var currentAccuracyMM: Double = 1.8
+
+    // Raw Point Cloud buffer (cho chế độ Point Cloud & Livestream PC)
+    private var rawPointPositions: [SIMD3<Float>] = []
+    private var rawPointColors: [UInt8] = []
+    private var rawVoxelSet: Set<Int64> = []
+    private let maxRawPoints = 450_000
 
     // Throttling để tối ưu hiệu năng và tránh nghẽn bộ nhớ
     private var lastMetricsUpdate: TimeInterval = 0
@@ -100,7 +111,19 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
 
     // MARK: - Cấu hình ARKit LiDAR
 
-    private func makeTrackingConfiguration() -> ARWorldTrackingConfiguration? {
+    private func makeTrackingConfiguration() -> ARConfiguration? {
+        if scanMode == .trueDepth {
+            guard ARFaceTrackingConfiguration.isSupported else {
+                DispatchQueue.main.async {
+                    self.statusMessage = "Thiết bị không hỗ trợ TrueDepth Camera."
+                }
+                return nil
+            }
+            let faceConfig = ARFaceTrackingConfiguration()
+            faceConfig.isLightEstimationEnabled = true
+            return faceConfig
+        }
+
         guard ARWorldTrackingConfiguration.isSupported else {
             DispatchQueue.main.async {
                 self.statusMessage = "Thiết bị không hỗ trợ ARKit World Tracking."
@@ -184,12 +207,16 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
             allMeshAnchors.removeAll()
             anchorColors.removeAll()
             meshNodes.removeAll()
+            rawPointPositions.removeAll()
+            rawPointColors.removeAll()
+            rawVoxelSet.removeAll()
             currentAccuracyMM = 1.8
         }
         tcpClient.clearPendingChunks()
         DispatchQueue.main.async {
             self.vertexCount = 0
             self.faceCount = 0
+            self.rawPointCount = 0
             self.missingAreaCount = 0
             self.sentChunkCount = 0
             self.coverageQuality = "Chưa quét"
@@ -244,11 +271,12 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     }
 
     private func processMeshAnchors(_ anchors: [ARAnchor], in session: ARSession) {
+        guard isRecording else { return }
         let meshList = anchors.compactMap { $0 as? ARMeshAnchor }
         guard !meshList.isEmpty else { return }
 
-        let thinMode = sensorEyeMode
-        let streamingNow = isLiveStreaming
+        let thinMode = sensorEyeMode || scanMode == .livestreamPC
+        let streamingNow = isLiveStreaming && (scanMode == .livestreamPC || scanConfig.streamToPCWhileScanning)
 
         let now = Date().timeIntervalSince1970
         var shouldSampleColors = false
@@ -313,10 +341,8 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        guard sensorEyeMode,
-              isScanning,
-              isLiveStreaming,
-              isConnectedToLaptop,
+        let wantsDepthCapture = isRecording && (scanMode == .pointCloud || scanMode == .livestreamPC || (isLiveStreaming && scanConfig.streamToPCWhileScanning))
+        guard wantsDepthCapture,
               let sceneDepth = frame.sceneDepth else {
             return
         }
@@ -325,7 +351,8 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         var shouldCapture = false
         var seq: UInt32 = 0
         depthTimeLock.lock()
-        if now - lastDepthSendTime >= 0.20 {
+        let minInterval: TimeInterval = (scanMode == .pointCloud) ? 0.16 : 0.20
+        if now - lastDepthSendTime >= minInterval {
             lastDepthSendTime = now
             depthFrameSeq &+= 1
             seq = depthFrameSeq
@@ -379,7 +406,9 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         let confBase = confMap.flatMap { CVPixelBufferGetBaseAddress($0)?.assumingMemoryBound(to: UInt8.self) }
         let confStrideBytes = confMap.map { CVPixelBufferGetBytesPerRow($0) } ?? 0
 
-        let step = 4
+        let step = max(1, scanConfig.resolution.rawValue)
+        let minConfidence = UInt8(scanConfig.confidence.rawValue)
+        let maxRange = max(0.5, min(5.0, scanConfig.maxRangeMeters))
         let scaleX = Float(cW) / Float(dW)
         let scaleY = Float(cH) / Float(dH)
         let estCount = ((dW + step - 1) / step) * ((dH + step - 1) / step)
@@ -402,12 +431,12 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                 let uvRowOffset = (py / 2) * uvStride
                 var dx = 0
                 while dx < dW {
-                    if let cr = confRow, cr[dx] < 1 {
+                    if let cr = confRow, cr[dx] < minConfidence {
                         dx += step
                         continue
                     }
                     let d = depthFloats[dx]
-                    if d.isFinite && d > 0.15 && d < 4.5 {
+                    if d.isFinite && d > 0.15 && d <= maxRange {
                         let imgX = (Float(dx) + 0.5) * scaleX
                         let px = Int(imgX)
                         if px >= 0 && px < cW {
@@ -435,17 +464,60 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
             dy += step
         }
 
-        guard !localPoints.isEmpty,
-              let packet = TCPStreamClient.encodeHUE1SensorPoints(
-                  frameSeq: seq,
-                  cameraTransform: frame.camera.transform,
-                  localPoints: localPoints,
-                  colors: colors
-              ) else {
-            return
+        guard !localPoints.isEmpty else { return }
+
+        // 1. Lưu đám mây điểm thô (Raw Point Cloud) trên iPhone
+        if scanMode == .pointCloud || scanMode == .livestreamPC {
+            let camTransform = frame.camera.transform
+            let voxelSize = Float(step) * 0.005
+            let invVoxel = 1.0 / max(0.004, voxelSize)
+            let ptCount = localPoints.count / 3
+
+            meshQueue.async { [weak self] in
+                guard let self = self else { return }
+                var added = 0
+                for i in 0..<ptCount {
+                    if self.rawPointPositions.count >= self.maxRawPoints { break }
+                    let lx = localPoints[i * 3]
+                    let ly = localPoints[i * 3 + 1]
+                    let lz = localPoints[i * 3 + 2]
+                    let world4 = simd_mul(camTransform, simd_float4(lx, ly, lz, 1.0))
+                    let wx = world4.x * self.scaleMultiplier
+                    let wy = world4.y * self.scaleMultiplier
+                    let wz = world4.z * self.scaleMultiplier
+
+                    let gx = Int64((wx * invVoxel).rounded()) & 0x1FFFFF
+                    let gy = Int64((wy * invVoxel).rounded()) & 0x1FFFFF
+                    let gz = Int64((wz * invVoxel).rounded()) & 0x1FFFFF
+                    let key = (gx << 42) | (gy << 21) | gz
+
+                    if self.rawVoxelSet.insert(key).inserted {
+                        self.rawPointPositions.append(SIMD3<Float>(wx, wy, wz))
+                        self.rawPointColors.append(colors[i * 3])
+                        self.rawPointColors.append(colors[i * 3 + 1])
+                        self.rawPointColors.append(colors[i * 3 + 2])
+                        added += 1
+                    }
+                }
+                if added > 0 {
+                    let total = self.rawPointPositions.count
+                    DispatchQueue.main.async {
+                        self.rawPointCount = total
+                    }
+                }
+            }
         }
 
-        tcpClient.enqueueChunk(key: "depth_latest", data: packet)
+        // 2. Truyền trực tiếp sang PC (Livestream Scan 3D)
+        if isLiveStreaming && isConnectedToLaptop,
+           let packet = TCPStreamClient.encodeHUE1SensorPoints(
+               frameSeq: seq,
+               cameraTransform: frame.camera.transform,
+               localPoints: localPoints,
+               colors: colors
+           ) {
+            tcpClient.enqueueChunk(key: "depth_latest", data: packet)
+        }
     }
 
     func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
@@ -675,6 +747,206 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                 self.connectionStatusMsg = msg
             }
             completion(success, msg)
+        }
+    }
+
+    // MARK: - Điều khiển Chế độ & Ghi hình (Laan Labs Clone + Livestream PC)
+
+    func setScanMode(_ mode: ScanMode) {
+        let needsSessionRestart = (scanMode == .trueDepth) != (mode == .trueDepth)
+        scanMode = mode
+        sensorEyeMode = (mode == .livestreamPC)
+        if mode == .lidarAdvanced {
+            enableSmoothing = scanConfig.enableSmoothing
+        }
+        if needsSessionRestart && isScanning {
+            resetScan()
+        }
+    }
+
+    func startRecording(serverIP: String, port: UInt16 = 18080) {
+        resetScan()
+        isRecording = true
+        if scanMode == .livestreamPC || scanConfig.streamToPCWhileScanning {
+            startLiveStream(serverIP: serverIP, port: port)
+        }
+    }
+
+    func captureViewportThumbnail() -> UIImage? {
+        return arView?.snapshot()
+    }
+
+    func stopRecordingAndSave(
+        storage: ScanStorageManager,
+        completion: @escaping (ScanRecord?) -> Void
+    ) {
+        let thumb = captureViewportThumbnail()
+        isRecording = false
+        if isLiveStreaming {
+            stopLiveStream()
+        }
+
+        let modeSnapshot = scanMode
+        let scaleSnapshot = scaleMultiplier
+
+        meshQueue.async { [weak self] in
+            guard let self = self else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+
+            if modeSnapshot == .pointCloud || (!self.rawPointPositions.isEmpty && self.allMeshAnchors.isEmpty) {
+                let pts = self.rawPointPositions
+                let cols = self.rawPointColors
+                guard !pts.isEmpty else {
+                    DispatchQueue.main.async { completion(nil) }
+                    return
+                }
+                let badge: ScanBadgeType = (modeSnapshot == .livestreamPC) ? .livePC : .pointCloud
+                storage.saveGeometryScan(
+                    title: "Untitled Scan",
+                    scanMode: modeSnapshot,
+                    badgeType: badge,
+                    positions: pts,
+                    colors: cols,
+                    normals: [],
+                    faces: [],
+                    imageCount: max(1, pts.count / 1500),
+                    thumbnail: thumb,
+                    completion: completion
+                )
+                return
+            }
+
+            let anchorsSnapshot = self.allMeshAnchors.values.sorted { $0.identifier.uuidString < $1.identifier.uuidString }
+            let colorsSnapshot = self.anchorColors
+            guard !anchorsSnapshot.isEmpty else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+
+            var positions: [SIMD3<Float>] = []
+            var colors: [UInt8] = []
+            var normals: [SIMD3<Float>] = []
+            var faces: [UInt32] = []
+            var vOffset: UInt32 = 0
+
+            for anchor in anchorsSnapshot {
+                let geom = anchor.geometry
+                let verts = geom.vertices
+                let norms = geom.normals
+                let tf = anchor.transform
+                let clr = colorsSnapshot[anchor.identifier]
+                let vCount = verts.count
+
+                for i in 0..<vCount {
+                    let v = verts[i]
+                    let w = simd_mul(tf, simd_float4(v.x, v.y, v.z, 1.0))
+                    positions.append(SIMD3<Float>(w.x * scaleSnapshot, w.y * scaleSnapshot, w.z * scaleSnapshot))
+
+                    if norms.count == vCount {
+                        let n = norms[i]
+                        let wn = simd_mul(tf, simd_float4(n.x, n.y, n.z, 0.0))
+                        normals.append(simd_normalize(SIMD3<Float>(wn.x, wn.y, wn.z)))
+                    }
+
+                    if let clr = clr, (i * 3 + 2) < clr.count {
+                        colors.append(clr[i * 3])
+                        colors.append(clr[i * 3 + 1])
+                        colors.append(clr[i * 3 + 2])
+                    } else {
+                        colors.append(contentsOf: [215, 195, 170])
+                    }
+                }
+
+                let fElem = geom.faces
+                if fElem.primitiveType == .triangle && fElem.indexCountPerPrimitive == 3 && vCount > 0 {
+                    for f in 0..<fElem.count {
+                        let i0 = fElem[f, 0]
+                        let i1 = fElem[f, 1]
+                        let i2 = fElem[f, 2]
+                        if i0 < vCount && i1 < vCount && i2 < vCount {
+                            faces.append(i0 + vOffset)
+                            faces.append(i1 + vOffset)
+                            faces.append(i2 + vOffset)
+                        }
+                    }
+                }
+                vOffset += UInt32(vCount)
+            }
+
+            let badge: ScanBadgeType = (modeSnapshot == .livestreamPC) ? .livePC : .textured
+            storage.saveGeometryScan(
+                title: "Untitled Scan",
+                scanMode: modeSnapshot,
+                badgeType: badge,
+                positions: positions,
+                colors: colors,
+                normals: normals,
+                faces: faces,
+                imageCount: max(1, anchorsSnapshot.count * 4),
+                thumbnail: thumb,
+                completion: completion
+            )
+        }
+    }
+
+    func sendSavedGeometryToPC(
+        geometry: LoadedScanGeometry,
+        serverIP: String,
+        port: UInt16 = 18080,
+        completion: @escaping (Bool, String) -> Void
+    ) {
+        guard !geometry.positions.isEmpty else {
+            completion(false, "Mô hình không có dữ liệu điểm 3D để gửi")
+            return
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let nVerts = geometry.positions.count
+            let nFaces = geometry.faces.count / 3
+            let packetType: UInt16 = nFaces > 0 ? 2 : 1
+
+            var data = Data(capacity: 16 + nVerts * 15 + nFaces * 12)
+            data.append(contentsOf: "HUE1".utf8)
+            var v1 = UInt16(1).littleEndian
+            var pt = packetType.littleEndian
+            var nv = UInt32(nVerts).littleEndian
+            var nf = UInt32(nFaces).littleEndian
+            withUnsafeBytes(of: &v1) { data.append(contentsOf: $0) }
+            withUnsafeBytes(of: &pt) { data.append(contentsOf: $0) }
+            withUnsafeBytes(of: &nv) { data.append(contentsOf: $0) }
+            withUnsafeBytes(of: &nf) { data.append(contentsOf: $0) }
+
+            for p in geometry.positions {
+                // Convert ARKit Y-up -> Z-up (x, -z, y)
+                var x = p.x.bitPattern.littleEndian
+                var y = (-p.z).bitPattern.littleEndian
+                var z = p.y.bitPattern.littleEndian
+                withUnsafeBytes(of: &x) { data.append(contentsOf: $0) }
+                withUnsafeBytes(of: &y) { data.append(contentsOf: $0) }
+                withUnsafeBytes(of: &z) { data.append(contentsOf: $0) }
+            }
+            for i in 0..<nVerts {
+                let cIdx = i * 3
+                if cIdx + 2 < geometry.colors.count {
+                    data.append(geometry.colors[cIdx])
+                    data.append(geometry.colors[cIdx + 1])
+                    data.append(geometry.colors[cIdx + 2])
+                } else {
+                    data.append(contentsOf: [200, 200, 200])
+                }
+            }
+            for idx in geometry.faces {
+                var u = idx.littleEndian
+                withUnsafeBytes(of: &u) { data.append(contentsOf: $0) }
+            }
+
+            TCPStreamClient.sendOneShotPacket(data, host: serverIP, port: port) { ok, msg in
+                DispatchQueue.main.async {
+                    completion(ok, msg)
+                }
+            }
         }
     }
 
