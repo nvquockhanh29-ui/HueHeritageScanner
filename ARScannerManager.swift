@@ -46,7 +46,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     private var rawPointPositions: [SIMD3<Float>] = []
     private var rawPointColors: [UInt8] = []
     private var rawVoxelSet: Set<Int64> = []
-    private let maxRawPoints = 1_200_000
+    private let maxRawPoints = 2_500_000
 
     // Throttling để tối ưu hiệu năng và tránh nghẽn bộ nhớ
     private var lastMetricsUpdate: TimeInterval = 0
@@ -477,9 +477,10 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         guard !localPoints.isEmpty else { return }
 
         // 1. Lưu đám mây điểm thô (Raw Point Cloud) trên iPhone
+        // Ở chế độ Livestream PC, dùng voxel dự phòng 25mm nhẹ hơn để không chạm trần RAM khi quét lâu
         if scanMode == .pointCloud || scanMode == .livestreamPC {
             let camTransform = frame.camera.transform
-            let voxelSize = Float(step) * 0.005
+            let voxelSize: Float = (scanMode == .livestreamPC) ? 0.025 : Float(step) * 0.005
             let invVoxel = 1.0 / max(0.004, voxelSize)
             let ptCount = localPoints.count / 3
 
@@ -509,10 +510,12 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                         added += 1
                     }
                 }
-                if added > 0 {
-                    let total = self.rawPointPositions.count
+                let displayTotal = (self.scanMode == .livestreamPC)
+                    ? max(self.rawPointPositions.count, self.sentChunkCount * 1800)
+                    : self.rawPointPositions.count
+                if added > 0 || self.scanMode == .livestreamPC {
                     DispatchQueue.main.async {
-                        self.rawPointCount = total
+                        self.rawPointCount = displayTotal
                     }
                 }
             }
