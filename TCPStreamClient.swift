@@ -26,6 +26,8 @@ final class TCPStreamClient {
     private var reconnectWorkItem: DispatchWorkItem?
     private var keepaliveTimer: DispatchSourceTimer?
     private var lastSendTime: TimeInterval = 0
+    private var lastSendStartTime: TimeInterval = 0
+    private let sendStallTimeout: TimeInterval = 3.0
     private var pendingChunks: [String: Data] = [:]
     private var pendingOrder: [String] = []
     private let maxPendingChunks = 64
@@ -88,6 +90,7 @@ final class TCPStreamClient {
             }
 
             self.isSending = true
+            self.lastSendStartTime = Date().timeIntervalSince1970
             conn.send(content: data, completion: .contentProcessed { [weak self] error in
                 guard let self = self, self.connection === conn else {
                     completion?(false)
@@ -130,6 +133,10 @@ final class TCPStreamClient {
                 self.pendingOrder.append(key)
             }
             self.pendingChunks[key] = data
+            if self.isSending, (Date().timeIntervalSince1970 - self.lastSendStartTime) >= self.sendStallTimeout {
+                self.recoverStalledSend(conn: conn)
+                return
+            }
             self.drainPendingQueueIfIdle()
         }
     }
@@ -156,6 +163,7 @@ final class TCPStreamClient {
         }
 
         self.isSending = true
+        self.lastSendStartTime = Date().timeIntervalSince1970
         conn.send(content: payload, completion: .contentProcessed { [weak self] error in
             guard let self = self, self.connection === conn else {
                 return
@@ -290,17 +298,27 @@ final class TCPStreamClient {
         timer.setEventHandler { [weak self] in
             guard let self = self,
                   let conn = self.connection,
-                  conn.state == .ready,
-                  !self.isSending,
-                  self.pendingOrder.isEmpty else {
+                  conn.state == .ready else {
+                return
+            }
+            let now = Date().timeIntervalSince1970
+            if self.isSending {
+                if (now - self.lastSendStartTime) >= self.sendStallTimeout {
+                    self.recoverStalledSend(conn: conn)
+                }
+                return
+            }
+            guard self.pendingOrder.isEmpty else {
+                self.drainPendingQueueIfIdle()
                 return
             }
             // Chỉ gửi heartbeat khi rảnh >= 1.5s để luồng quét 0.6s không bị chèn gói ping thừa.
-            let elapsed = Date().timeIntervalSince1970 - self.lastSendTime
+            let elapsed = now - self.lastSendTime
             guard elapsed >= 1.5 else { return }
 
             let pingData = Data("{\"type\":\"ping\"}\n".utf8)
             self.isSending = true
+            self.lastSendStartTime = now
             conn.send(content: pingData, completion: .contentProcessed { [weak self] error in
                 guard let self = self, self.connection === conn else { return }
                 self.isSending = false
@@ -317,6 +335,18 @@ final class TCPStreamClient {
         }
         timer.resume()
         keepaliveTimer = timer
+    }
+
+    private func recoverStalledSend(conn: NWConnection) {
+        stopKeepaliveTimer()
+        isSending = false
+        connection = nil
+        conn.stateUpdateHandler = nil
+        conn.cancel()
+        notifyState(.waiting("Đang tự động khôi phục luồng TCP bị nghẽn..."))
+        if shouldStayConnected {
+            startNewConnection()
+        }
     }
 
     private func stopKeepaliveTimer() {

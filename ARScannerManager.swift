@@ -13,6 +13,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     @Published var scanConfig = ScanConfig()
     @Published var isRecording = false
     @Published var rawPointCount = 0
+    @Published var streamedPointCount = 0
 
     @Published var isScanning = false
     @Published var vertexCount = 0
@@ -50,6 +51,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     private let rollingPartLimit = 200_000
     private var rollingPartIndex = 1
     private var rollingSessionPrefix = "Scan"
+    private var streamedPointTotal = 0
     private let maxRawPoints = 2_500_000
 
     // Throttling để tối ưu hiệu năng và tránh nghẽn bộ nhớ
@@ -236,6 +238,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
             rawPointColors.removeAll()
             rawPointNormals.removeAll()
             rawVoxelSet.removeAll()
+            streamedPointTotal = 0
             currentAccuracyMM = 1.8
         }
         tcpClient.clearPendingChunks()
@@ -243,6 +246,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
             self.vertexCount = 0
             self.faceCount = 0
             self.rawPointCount = 0
+            self.streamedPointCount = 0
             self.missingAreaCount = 0
             self.sentChunkCount = 0
             self.coverageQuality = "Chưa quét"
@@ -607,10 +611,17 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                     )
                 }
 
+                self.streamedPointTotal += ptCount
+                let totalStreamed = self.streamedPointTotal
                 let displayTotal = (self.scanMode == .livestreamPC)
-                    ? max(self.rawPointPositions.count, self.sentChunkCount * 1800)
+                    ? max(self.rawPointPositions.count, totalStreamed)
                     : ((self.rollingPartIndex - 1) * self.rollingPartLimit + self.rawPointPositions.count)
-                if added > 0 || self.scanMode == .livestreamPC {
+                if self.scanMode == .livestreamPC {
+                    DispatchQueue.main.async {
+                        self.streamedPointCount = totalStreamed
+                        self.rawPointCount = displayTotal
+                    }
+                } else if added > 0 {
                     DispatchQueue.main.async {
                         self.rawPointCount = displayTotal
                     }
@@ -885,6 +896,9 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         df.dateFormat = "HHmmss"
         rollingSessionPrefix = (scanMode == .livestreamPC ? "Live" : "Scan") + "_" + df.string(from: Date())
         isRecording = true
+        DispatchQueue.main.async {
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
         autosaveTimer?.invalidate()
         autosaveTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
             self?.writeAutosaveCheckpoint()
@@ -941,6 +955,9 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     ) {
         let thumb = captureViewportThumbnail()
         isRecording = false
+        DispatchQueue.main.async {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
         autosaveTimer?.invalidate()
         autosaveTimer = nil
         storage.clearCrashCheckpoint()
