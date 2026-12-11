@@ -46,6 +46,9 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     private var rawPointPositions: [SIMD3<Float>] = []
     private var rawPointColors: [UInt8] = []
     private var rawVoxelSet: Set<Int64> = []
+    private let rollingPartLimit = 200_000
+    private var rollingPartIndex = 1
+    private var rollingSessionPrefix = "Scan"
     private let maxRawPoints = 2_500_000
 
     // Throttling để tối ưu hiệu năng và tránh nghẽn bộ nhớ
@@ -510,9 +513,36 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                         added += 1
                     }
                 }
+
+                // Tự động xoay vòng lưu thành nhiều phần (200k điểm/phần) và dọn sạch RAM iPhone,
+                // trong khi PC vẫn ghép liên tục 1 mô hình duy nhất không bị ngắt quãng.
+                if self.rawPointPositions.count >= self.rollingPartLimit {
+                    let partPos = self.rawPointPositions
+                    let partCol = self.rawPointColors
+                    let partTitle = "\(self.rollingSessionPrefix)_Part\(self.rollingPartIndex)"
+                    let modeSnap = self.scanMode
+                    self.rollingPartIndex += 1
+                    self.rawPointPositions.removeAll(keepingCapacity: false)
+                    self.rawPointColors.removeAll(keepingCapacity: false)
+                    self.rawVoxelSet.removeAll(keepingCapacity: false)
+
+                    let badge: ScanBadgeType = (modeSnap == .livestreamPC) ? .livePC : .pointCloud
+                    ScanStorageManager.shared.saveGeometryScan(
+                        title: partTitle,
+                        scanMode: modeSnap,
+                        badgeType: badge,
+                        positions: partPos,
+                        colors: partCol,
+                        normals: [],
+                        faces: [],
+                        imageCount: max(1, partPos.count / 1500),
+                        thumbnail: nil
+                    )
+                }
+
                 let displayTotal = (self.scanMode == .livestreamPC)
                     ? max(self.rawPointPositions.count, self.sentChunkCount * 1800)
-                    : self.rawPointPositions.count
+                    : ((self.rollingPartIndex - 1) * self.rollingPartLimit + self.rawPointPositions.count)
                 if added > 0 || self.scanMode == .livestreamPC {
                     DispatchQueue.main.async {
                         self.rawPointCount = displayTotal
@@ -779,6 +809,10 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
 
     func startRecording(serverIP: String, port: UInt16 = 18080) {
         resetScan()
+        rollingPartIndex = 1
+        let df = DateFormatter()
+        df.dateFormat = "HHmmss"
+        rollingSessionPrefix = (scanMode == .livestreamPC ? "Live" : "Scan") + "_" + df.string(from: Date())
         isRecording = true
         autosaveTimer?.invalidate()
         autosaveTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in

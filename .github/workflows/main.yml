@@ -102,7 +102,7 @@ jobs:
       - name: Upload IPAs Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: HueHeritage-IPAs-v4.4
+          name: HueHeritage-IPAs-v4.5
           path: |
             HueHeritageScanner.ipa
             HueHeritageAR.ipa
@@ -110,8 +110,8 @@ jobs:
       - name: Publish Direct Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.4
-          name: "Huế Heritage iOS v4.4 (Unlimited Live Scan + 2.5M Local Points)"
+          tag_name: v4.5
+          name: "Huế Heritage iOS v4.5 (Rolling Multi-Part RAM Relief + Continuous PC)"
           body: |
             ## Bản phát hành v4.0 — 3D Scanner App Clone + Livestream Scan 3D (PC)
             - 7 chế độ quét: LiDAR, LiDAR Advanced (Confidence/Resolution/Range), Point Cloud thô, Photos, TrueDepth, RoomPlan, và Livestream PC (TCP HUE1 :18080).
