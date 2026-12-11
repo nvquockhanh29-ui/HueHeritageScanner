@@ -232,6 +232,30 @@ struct ContentView: View {
                 .padding(.vertical, isExpandedView ? 0 : 90)
                 .edgesIgnoringSafeArea(.all)
 
+            // Khung ngắm vùng quét hiện vật gần (Camera sau, loại bỏ vật thể xa/rìa)
+            if scanner.scanMode == .trueDepth {
+                VStack(spacing: 8) {
+                    Spacer()
+                    RoundedRectangle(cornerRadius: 18)
+                        .strokeBorder(
+                            scanner.isRecording ? Color.orange : Color.white.opacity(0.65),
+                            style: StrokeStyle(lineWidth: 1.5, dash: [8, 6])
+                        )
+                        .frame(width: 240, height: 240)
+                        .allowsHitTesting(false)
+
+                    Text("Vùng quét hiện vật • Phạm vi ≤ \(String(format: "%.2fm", scanner.scanConfig.artifactMaxRangeMeters))")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.orange)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.60))
+                        .cornerRadius(10)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            }
+
             VStack(spacing: 0) {
                 // Top Bar
                 HStack(spacing: 12) {
@@ -250,7 +274,7 @@ struct ContentView: View {
                             .clipShape(Circle())
                     }
 
-                    if scanner.scanMode == .lidarAdvanced || scanner.scanMode == .pointCloud || scanner.scanMode == .livestreamPC {
+                    if scanner.scanMode == .lidarAdvanced || scanner.scanMode == .pointCloud || scanner.scanMode == .livestreamPC || scanner.scanMode == .trueDepth {
                         Button(action: {
                             withAnimation(.spring(response: 0.25)) {
                                 showQuickTunePanel.toggle()
@@ -325,8 +349,11 @@ struct ContentView: View {
                 if scanner.isRecording {
                     HStack(spacing: 10) {
                         Circle().fill(Color.red).frame(width: 8, height: 8)
-                        if scanner.scanMode == .pointCloud || scanner.scanMode == .livestreamPC {
-                            Text("\(scanner.rawPointCount / 1000)k pts")
+                        if scanner.scanMode == .pointCloud || scanner.scanMode == .livestreamPC || scanner.scanMode == .trueDepth {
+                            let ptsText = scanner.rawPointCount >= 1000
+                                ? "\(scanner.rawPointCount / 1000)k pts"
+                                : "\(scanner.rawPointCount) pts"
+                            Text(ptsText)
                                 .font(.system(size: 12, weight: .bold, design: .monospaced))
                         } else {
                             Text("\(scanner.vertexCount / 1000)k verts")
@@ -443,7 +470,7 @@ struct ContentView: View {
                     withAnimation(.easeOut(duration: 0.15)) {
                         showModeMenu = false
                     }
-                    if mode == .lidarAdvanced || mode == .pointCloud || mode == .livestreamPC {
+                    if mode == .lidarAdvanced || mode == .pointCloud || mode == .livestreamPC || mode == .trueDepth {
                         showQuickTunePanel = true
                     } else {
                         showQuickTunePanel = false
@@ -537,13 +564,32 @@ struct ContentView: View {
                 }
             }
 
-            HStack {
-                Text("Range \(String(format: "%.1fm", scanner.scanConfig.maxRangeMeters))")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.9))
-                    .frame(width: 68, alignment: .leading)
-                Slider(value: $scanner.scanConfig.maxRangeMeters, in: 0.5...5.0, step: 0.5)
-                    .accentColor(.cyan)
+            if scanner.scanMode == .trueDepth {
+                HStack {
+                    Text("Gần \(String(format: "%.2fm", scanner.scanConfig.artifactMaxRangeMeters))")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.orange)
+                        .frame(width: 68, alignment: .leading)
+                    Slider(value: $scanner.scanConfig.artifactMaxRangeMeters, in: 0.25...1.50, step: 0.05)
+                        .accentColor(.orange)
+                    Button(action: { scanner.toggleTorch() }) {
+                        Image(systemName: scanner.isTorchOn ? "flashlight.on.fill" : "flashlight.off.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(scanner.isTorchOn ? .yellow : .white)
+                            .frame(width: 32, height: 28)
+                            .background(Color.white.opacity(0.16))
+                            .cornerRadius(8)
+                    }
+                }
+            } else {
+                HStack {
+                    Text("Range \(String(format: "%.1fm", scanner.scanConfig.maxRangeMeters))")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.9))
+                        .frame(width: 68, alignment: .leading)
+                    Slider(value: $scanner.scanConfig.maxRangeMeters, in: 0.5...5.0, step: 0.5)
+                        .accentColor(.cyan)
+                }
             }
 
             Toggle(isOn: $scanner.scanConfig.streamToPCWhileScanning) {

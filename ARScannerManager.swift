@@ -42,9 +42,10 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     private var meshNodes: [UUID: SCNNode] = [:]
     private var currentAccuracyMM: Double = 1.8
 
-    // Raw Point Cloud buffer (cho chế độ Point Cloud & Livestream PC)
+    // Raw Point Cloud buffer (cho chế độ Point Cloud, TrueDepth Hiện vật & Livestream PC)
     private var rawPointPositions: [SIMD3<Float>] = []
     private var rawPointColors: [UInt8] = []
+    private var rawPointNormals: [SIMD3<Float>] = []
     private var rawVoxelSet: Set<Int64> = []
     private let rollingPartLimit = 200_000
     private var rollingPartIndex = 1
@@ -118,15 +119,34 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
 
     private func makeTrackingConfiguration() -> ARConfiguration? {
         if scanMode == .trueDepth {
-            guard ARFaceTrackingConfiguration.isSupported else {
+            guard ARWorldTrackingConfiguration.isSupported else {
                 DispatchQueue.main.async {
-                    self.statusMessage = "Thiết bị không hỗ trợ TrueDepth Camera."
+                    self.statusMessage = "Thiết bị không hỗ trợ ARKit World Tracking."
                 }
                 return nil
             }
-            let faceConfig = ARFaceTrackingConfiguration()
-            faceConfig.isLightEstimationEnabled = true
-            return faceConfig
+            let configuration = ARWorldTrackingConfiguration()
+            if let bestFormat = ARWorldTrackingConfiguration.supportedVideoFormats.max(by: {
+                let areaA = $0.imageResolution.width * $0.imageResolution.height
+                let areaB = $1.imageResolution.width * $1.imageResolution.height
+                if areaA != areaB { return areaA < areaB }
+                return $0.framesPerSecond < $1.framesPerSecond
+            }) {
+                configuration.videoFormat = bestFormat
+            }
+            configuration.isAutoFocusEnabled = true
+
+            if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+                configuration.frameSemantics.insert(.sceneDepth)
+            } else {
+                DispatchQueue.main.async {
+                    self.statusMessage = "Thiết bị không có cảm biến chiều sâu LiDAR ở camera sau."
+                }
+                return nil
+            }
+            configuration.environmentTexturing = .none
+            configuration.planeDetection = []
+            return configuration
         }
 
         guard ARWorldTrackingConfiguration.isSupported else {
@@ -214,6 +234,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
             meshNodes.removeAll()
             rawPointPositions.removeAll()
             rawPointColors.removeAll()
+            rawPointNormals.removeAll()
             rawVoxelSet.removeAll()
             currentAccuracyMM = 1.8
         }
@@ -276,7 +297,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     }
 
     private func processMeshAnchors(_ anchors: [ARAnchor], in session: ARSession) {
-        guard isRecording else { return }
+        guard isRecording, scanMode != .trueDepth else { return }
         let meshList = anchors.compactMap { $0 as? ARMeshAnchor }
         guard !meshList.isEmpty else { return }
 
@@ -346,17 +367,21 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        let wantsDepthCapture = isRecording && (scanMode == .pointCloud || scanMode == .livestreamPC || (isLiveStreaming && scanConfig.streamToPCWhileScanning))
+        let isArtifactMode = (scanMode == .trueDepth)
+        let wantsDepthCapture = isRecording && (scanMode == .pointCloud || isArtifactMode || scanMode == .livestreamPC || (isLiveStreaming && scanConfig.streamToPCWhileScanning))
         guard wantsDepthCapture,
               let sceneDepth = frame.sceneDepth else {
             return
+        }
+        if isArtifactMode {
+            guard case .normal = frame.camera.trackingState else { return }
         }
 
         let now = Date().timeIntervalSince1970
         var shouldCapture = false
         var seq: UInt32 = 0
         depthTimeLock.lock()
-        let minInterval: TimeInterval = (scanMode == .pointCloud || scanMode == .livestreamPC) ? 0.10 : 0.14
+        let minInterval: TimeInterval = isArtifactMode ? 0.08 : ((scanMode == .pointCloud || scanMode == .livestreamPC) ? 0.10 : 0.14)
         if now - lastDepthSendTime >= minInterval {
             lastDepthSendTime = now
             depthFrameSeq &+= 1
@@ -411,41 +436,58 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         let confBase = confMap.flatMap { CVPixelBufferGetBaseAddress($0)?.assumingMemoryBound(to: UInt8.self) }
         let confStrideBytes = confMap.map { CVPixelBufferGetBytesPerRow($0) } ?? 0
 
-        let step = max(1, scanConfig.resolution.rawValue)
+        let step = isArtifactMode ? 1 : max(1, scanConfig.resolution.rawValue)
         let minConfidence = UInt8(scanConfig.confidence.rawValue)
-        let maxRange = max(0.5, min(5.0, scanConfig.maxRangeMeters))
+        let minRange: Float = isArtifactMode ? 0.12 : 0.15
+        let maxRange: Float = isArtifactMode
+            ? max(0.25, min(1.5, scanConfig.artifactMaxRangeMeters))
+            : max(0.5, min(5.0, scanConfig.maxRangeMeters))
+        let flyingThreshold: Float = isArtifactMode ? 0.025 : 0.12
         let scaleX = Float(cW) / Float(dW)
         let scaleY = Float(cH) / Float(dH)
         let estCount = ((dW + step - 1) / step) * ((dH + step - 1) / step)
+
+        let dxStart = isArtifactMode ? Int(Float(dW) * 0.10) : 0
+        let dxEnd = isArtifactMode ? Int(Float(dW) * 0.90) : dW
+        let dyStart = isArtifactMode ? Int(Float(dH) * 0.10) : 0
+        let dyEnd = isArtifactMode ? Int(Float(dH) * 0.90) : dH
 
         var localPoints: [Float32] = []
         localPoints.reserveCapacity(estCount * 3)
         var colors: [UInt8] = []
         colors.reserveCapacity(estCount * 3)
 
-        var dy = 0
-        while dy < dH {
+        var dy = dyStart
+        while dy < dyEnd {
             let depthRow = depthBase.advanced(by: dy * depthStrideBytes)
             let depthFloats = UnsafePointer<Float32>(OpaquePointer(depthRow))
+            let depthNextRowFloats: UnsafePointer<Float32>? = (dy + 1 < dH)
+                ? UnsafePointer<Float32>(OpaquePointer(depthBase.advanced(by: (dy + 1) * depthStrideBytes)))
+                : nil
             let confRow = confBase?.advanced(by: dy * confStrideBytes)
             let imgY = (Float(dy) + 0.5) * scaleY
             let py = Int(imgY)
 
             if py >= 0 && py < cH {
-                let yRowOffset = py * yStride
-                let uvRowOffset = (py / 2) * uvStride
-                var dx = 0
-                while dx < dW {
+                var dx = dxStart
+                while dx < dxEnd {
                     if let cr = confRow, cr[dx] < minConfidence {
                         dx += step
                         continue
                     }
                     let d = depthFloats[dx]
-                    if d.isFinite && d > 0.15 && d <= maxRange {
-                        // Lọc điểm nhiễu biên (flying pixel) khi độ sâu nhảy vọt > 12cm
+                    if d.isFinite && d > minRange && d <= maxRange {
+                        // Lọc điểm nhiễu biên (flying pixel) khi độ sâu nhảy vọt
                         if dx + 1 < dW {
-                            let dNext = depthFloats[dx + 1]
-                            if dNext.isFinite && abs(d - dNext) > 0.12 {
+                            let dNextX = depthFloats[dx + 1]
+                            if dNextX.isFinite && abs(d - dNextX) > flyingThreshold {
+                                dx += step
+                                continue
+                            }
+                        }
+                        if isArtifactMode, let nextRow = depthNextRowFloats {
+                            let dNextY = nextRow[dx]
+                            if dNextY.isFinite && abs(d - dNextY) > flyingThreshold {
                                 dx += step
                                 continue
                             }
@@ -461,14 +503,29 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                             localPoints.append(Float32(yCam))
                             localPoints.append(Float32(zCam))
 
-                            let yVal = Float(yBase[yRowOffset + px])
-                            let uvCol = (px / 2) * 2
+                            // Nội suy song tuyến (Bilinear) trên ảnh camera độ phân giải cao cho màu sắc sắc nét nhất
+                            let x0 = max(0, min(cW - 1, Int(floor(imgX))))
+                            let y0 = max(0, min(cH - 1, Int(floor(imgY))))
+                            let x1 = min(cW - 1, x0 + 1)
+                            let y1 = min(cH - 1, y0 + 1)
+                            let fxPix = max(0.0, min(1.0, imgX - Float(x0)))
+                            let fyPix = max(0.0, min(1.0, imgY - Float(y0)))
+
+                            let y00 = Float(yBase[y0 * yStride + x0])
+                            let y10 = Float(yBase[y0 * yStride + x1])
+                            let y01 = Float(yBase[y1 * yStride + x0])
+                            let y11 = Float(yBase[y1 * yStride + x1])
+                            let yVal = (y00 * (1 - fxPix) + y10 * fxPix) * (1 - fyPix)
+                                     + (y01 * (1 - fxPix) + y11 * fxPix) * fyPix
+
+                            let uvRowOffset = (y0 / 2) * uvStride
+                            let uvCol = (x0 / 2) * 2
                             let cbVal = Float(uvBase[uvRowOffset + uvCol]) - 128.0
                             let crVal = Float(uvBase[uvRowOffset + uvCol + 1]) - 128.0
 
-                            colors.append(UInt8(clamping: Int(yVal + 1.402 * crVal)))
-                            colors.append(UInt8(clamping: Int(yVal - 0.344136 * cbVal - 0.714136 * crVal)))
-                            colors.append(UInt8(clamping: Int(yVal + 1.772 * cbVal)))
+                            colors.append(UInt8(clamping: Int((yVal + 1.402 * crVal).rounded())))
+                            colors.append(UInt8(clamping: Int((yVal - 0.344136 * cbVal - 0.714136 * crVal).rounded())))
+                            colors.append(UInt8(clamping: Int((yVal + 1.772 * cbVal).rounded())))
                         }
                     }
                     dx += step
@@ -480,11 +537,16 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         guard !localPoints.isEmpty else { return }
 
         // 1. Lưu đám mây điểm thô (Raw Point Cloud) trên iPhone
-        // Ở chế độ Livestream PC, dùng voxel dự phòng 25mm nhẹ hơn để không chạm trần RAM khi quét lâu
-        if scanMode == .pointCloud || scanMode == .livestreamPC {
+        // Chế độ Hiện vật (trueDepth camera sau): voxel siêu mịn 2.5mm; Livestream PC: 25mm
+        if scanMode == .pointCloud || isArtifactMode || scanMode == .livestreamPC {
             let camTransform = frame.camera.transform
-            let voxelSize: Float = (scanMode == .livestreamPC) ? 0.025 : Float(step) * 0.005
-            let invVoxel = 1.0 / max(0.004, voxelSize)
+            let camPos = SIMD3<Float>(
+                camTransform.columns.3.x * scaleMultiplier,
+                camTransform.columns.3.y * scaleMultiplier,
+                camTransform.columns.3.z * scaleMultiplier
+            )
+            let voxelSize: Float = isArtifactMode ? 0.0025 : ((scanMode == .livestreamPC) ? 0.025 : Float(step) * 0.005)
+            let invVoxel = 1.0 / max(0.002, voxelSize)
             let ptCount = localPoints.count / 3
 
             meshQueue.async { [weak self] in
@@ -500,23 +562,28 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                     let wy = world4.y * self.scaleMultiplier
                     let wz = world4.z * self.scaleMultiplier
 
-                    let gx = Int64((wx * invVoxel).rounded()) & 0x1FFFFF
-                    let gy = Int64((wy * invVoxel).rounded()) & 0x1FFFFF
-                    let gz = Int64((wz * invVoxel).rounded()) & 0x1FFFFF
+                    let gx = (Int64((wx * invVoxel).rounded()) + 524_288) & 0x1FFFFF
+                    let gy = (Int64((wy * invVoxel).rounded()) + 524_288) & 0x1FFFFF
+                    let gz = (Int64((wz * invVoxel).rounded()) + 524_288) & 0x1FFFFF
                     let key = (gx << 42) | (gy << 21) | gz
 
                     if self.rawVoxelSet.insert(key).inserted {
-                        self.rawPointPositions.append(SIMD3<Float>(wx, wy, wz))
+                        let wPos = SIMD3<Float>(wx, wy, wz)
+                        self.rawPointPositions.append(wPos)
                         self.rawPointColors.append(colors[i * 3])
                         self.rawPointColors.append(colors[i * 3 + 1])
                         self.rawPointColors.append(colors[i * 3 + 2])
+                        if isArtifactMode {
+                            let toCam = camPos - wPos
+                            let lenSq = simd_length_squared(toCam)
+                            self.rawPointNormals.append(lenSq > 1e-10 ? simd_normalize(toCam) : SIMD3<Float>(0, 1, 0))
+                        }
                         added += 1
                     }
                 }
 
-                // Tự động xoay vòng lưu thành nhiều phần (200k điểm/phần) và dọn sạch RAM iPhone,
-                // trong khi PC vẫn ghép liên tục 1 mô hình duy nhất không bị ngắt quãng.
-                if self.rawPointPositions.count >= self.rollingPartLimit {
+                // Tự động xoay vòng lưu thành nhiều phần cho quét phòng rộng (không cắt ở chế độ Hiện vật nhỏ)
+                if !isArtifactMode && self.rawPointPositions.count >= self.rollingPartLimit {
                     let partPos = self.rawPointPositions
                     let partCol = self.rawPointColors
                     let partTitle = "\(self.rollingSessionPrefix)_Part\(self.rollingPartIndex)"
@@ -801,6 +868,10 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         sensorEyeMode = (mode == .livestreamPC)
         if mode == .lidarAdvanced {
             enableSmoothing = scanConfig.enableSmoothing
+        } else if mode == .trueDepth {
+            scanConfig.confidence = .high
+            scanConfig.resolution = .ultra
+            enableSmoothing = false
         }
         if needsSessionRestart && isScanning {
             resetScan()
@@ -883,6 +954,48 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         meshQueue.async { [weak self] in
             guard let self = self else {
                 DispatchQueue.main.async { completion(nil) }
+                return
+            }
+
+            if modeSnapshot == .trueDepth {
+                let pts = self.rawPointPositions
+                let cols = self.rawPointColors
+                let norms = self.rawPointNormals
+                guard !pts.isEmpty else {
+                    DispatchQueue.main.async { completion(nil) }
+                    return
+                }
+                if let mesh = PointCloudMesher.reconstruct(positions: pts, colors: cols, normals: norms) {
+                    storage.saveGeometryScan(
+                        title: "Hiện vật 3D",
+                        scanMode: modeSnapshot,
+                        badgeType: .textured,
+                        positions: mesh.positions,
+                        colors: mesh.colors,
+                        normals: mesh.normals,
+                        faces: mesh.faces,
+                        imageCount: max(1, pts.count / 1500),
+                        thumbnail: thumb,
+                        rawPositions: pts,
+                        rawColors: cols,
+                        completion: completion
+                    )
+                } else {
+                    storage.saveGeometryScan(
+                        title: "Hiện vật (Điểm)",
+                        scanMode: modeSnapshot,
+                        badgeType: .pointCloud,
+                        positions: pts,
+                        colors: cols,
+                        normals: norms,
+                        faces: [],
+                        imageCount: max(1, pts.count / 1500),
+                        thumbnail: thumb,
+                        rawPositions: pts,
+                        rawColors: cols,
+                        completion: completion
+                    )
+                }
                 return
             }
 

@@ -296,15 +296,23 @@ enum ScanExporter {
         }
     }
 
+    private static func pointCloudSource(from geometry: LoadedScanGeometry) -> (positions: [SIMD3<Float>], colors: [UInt8]) {
+        if !geometry.rawPointPositions.isEmpty {
+            return (geometry.rawPointPositions, geometry.rawPointColors)
+        }
+        return (geometry.positions, geometry.colors)
+    }
+
     // MARK: - ASPRS LAS 1.2 (Point Data Record Format 2 - RGB)
 
     private static func exportLAS(geometry: LoadedScanGeometry, to url: URL) -> URL? {
-        let nVerts = geometry.positions.count
+        let src = pointCloudSource(from: geometry)
+        let nVerts = src.positions.count
         guard nVerts > 0 else { return nil }
 
         var minP = SIMD3<Double>(repeating: .greatestFiniteMagnitude)
         var maxP = SIMD3<Double>(repeating: -.greatestFiniteMagnitude)
-        for p in geometry.positions {
+        for p in src.positions {
             // Convert ARKit Y-up to Z-up for GIS/HBIM LAS standard
             let x = Double(p.x)
             let y = Double(-p.z)
@@ -349,7 +357,7 @@ enum ScanExporter {
         appendDoubleLE(maxP.z, to: &data); appendDoubleLE(minP.z, to: &data)
 
         for i in 0..<nVerts {
-            let p = geometry.positions[i]
+            let p = src.positions[i]
             let x = Int32((Double(p.x) / scale).rounded())
             let y = Int32((Double(-p.z) / scale).rounded())
             let z = Int32((Double(p.y) / scale).rounded())
@@ -364,10 +372,10 @@ enum ScanExporter {
             appendLE(UInt16(1), to: &data) // Point source ID
 
             let cIdx = i * 3
-            if cIdx + 2 < geometry.colors.count {
-                appendLE(UInt16(geometry.colors[cIdx]) << 8, to: &data)
-                appendLE(UInt16(geometry.colors[cIdx + 1]) << 8, to: &data)
-                appendLE(UInt16(geometry.colors[cIdx + 2]) << 8, to: &data)
+            if cIdx + 2 < src.colors.count {
+                appendLE(UInt16(src.colors[cIdx]) << 8, to: &data)
+                appendLE(UInt16(src.colors[cIdx + 1]) << 8, to: &data)
+                appendLE(UInt16(src.colors[cIdx + 2]) << 8, to: &data)
             } else {
                 appendLE(UInt16(51200), to: &data)
                 appendLE(UInt16(51200), to: &data)
@@ -386,12 +394,13 @@ enum ScanExporter {
     // MARK: - ASTM E57 (XML + Binary Header)
 
     private static func exportE57(geometry: LoadedScanGeometry, to url: URL) -> URL? {
-        let nVerts = geometry.positions.count
+        let src = pointCloudSource(from: geometry)
+        let nVerts = src.positions.count
         guard nVerts > 0 else { return nil }
 
         var minP = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
         var maxP = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
-        for p in geometry.positions {
+        for p in src.positions {
             minP = simd_min(minP, p)
             maxP = simd_max(maxP, p)
         }
@@ -399,13 +408,13 @@ enum ScanExporter {
         var binaryPoints = Data()
         binaryPoints.reserveCapacity(nVerts * 15)
         for i in 0..<nVerts {
-            let p = geometry.positions[i]
+            let p = src.positions[i]
             appendVec3(SIMD3<Float>(p.x, -p.z, p.y), to: &binaryPoints)
             let cIdx = i * 3
-            if cIdx + 2 < geometry.colors.count {
-                binaryPoints.append(geometry.colors[cIdx])
-                binaryPoints.append(geometry.colors[cIdx + 1])
-                binaryPoints.append(geometry.colors[cIdx + 2])
+            if cIdx + 2 < src.colors.count {
+                binaryPoints.append(src.colors[cIdx])
+                binaryPoints.append(src.colors[cIdx + 1])
+                binaryPoints.append(src.colors[cIdx + 2])
             } else {
                 binaryPoints.append(contentsOf: [200, 200, 200])
             }
@@ -471,17 +480,18 @@ enum ScanExporter {
     // MARK: - ASCII XYZ
 
     private static func exportXYZ(geometry: LoadedScanGeometry, to url: URL) -> URL? {
+        let src = pointCloudSource(from: geometry)
         var lines: [String] = []
-        lines.reserveCapacity(geometry.positions.count)
-        for i in 0..<geometry.positions.count {
-            let p = geometry.positions[i]
+        lines.reserveCapacity(src.positions.count)
+        for i in 0..<src.positions.count {
+            let p = src.positions[i]
             let cIdx = i * 3
-            if cIdx + 2 < geometry.colors.count {
+            if cIdx + 2 < src.colors.count {
                 lines.append(String(format: "%.5f %.5f %.5f %d %d %d",
                                     p.x, p.y, p.z,
-                                    geometry.colors[cIdx],
-                                    geometry.colors[cIdx + 1],
-                                    geometry.colors[cIdx + 2]))
+                                    src.colors[cIdx],
+                                    src.colors[cIdx + 1],
+                                    src.colors[cIdx + 2]))
             } else {
                 lines.append(String(format: "%.5f %.5f %.5f 200 200 200", p.x, p.y, p.z))
             }

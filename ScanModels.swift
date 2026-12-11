@@ -19,7 +19,7 @@ enum ScanMode: String, CaseIterable, Codable, Identifiable {
         case .lidarAdvanced: return "LiDAR Advanced"
         case .pointCloud: return "Point Cloud"
         case .photos: return "Photos"
-        case .trueDepth: return "TrueDepth"
+        case .trueDepth: return "TrueDepth (Hiện vật)"
         case .roomPlan: return "RoomPlan"
         case .livestreamPC: return "Livestream PC"
         }
@@ -43,7 +43,7 @@ enum ScanMode: String, CaseIterable, Codable, Identifiable {
         case .lidarAdvanced: return "bolt"
         case .pointCloud: return "circle.hexagongrid.fill"
         case .photos: return "camera.fill"
-        case .trueDepth: return "face.smiling"
+        case .trueDepth: return "cube.fill"
         case .roomPlan: return "cube.transparent"
         case .livestreamPC: return "desktopcomputer"
         }
@@ -72,7 +72,7 @@ enum ScanMode: String, CaseIterable, Codable, Identifiable {
         case .photos:
             return "Chụp bộ ảnh chồng lấn (Auto Capture / Manual) phục vụ Photogrammetry tái tạo texture siêu nét."
         case .trueDepth:
-            return "Sử dụng camera trước TrueDepth để quét chi tiết hiện vật nhỏ ở cự ly gần."
+            return "Chế độ camera sau chuyên quét hiện vật & vật thể nhỏ ở cự ly gần (0.12m – 0.65m). Tự động lấy nét độ phân giải cao nhất, lọc nền xa và xuất được cả mô hình 3D (OBJ, STL, USDZ, GLB) lẫn file điểm (PLY, LAS, E57, XYZ)."
         case .roomPlan:
             return "Quét mặt bằng kiến trúc (tường, cửa đi, cửa sổ, nội thất) bằng Apple RoomPlan."
         case .livestreamPC:
@@ -119,6 +119,7 @@ struct ScanConfig: Codable, Equatable {
     var confidence: ScanConfidence = .medium
     var resolution: ScanResolution = .high
     var maxRangeMeters: Float = 3.5
+    var artifactMaxRangeMeters: Float = 0.65
     var enableSmoothing: Bool = true
     var streamToPCWhileScanning: Bool = false
 }
@@ -219,4 +220,6 @@ struct LoadedScanGeometry {
     var faces: [UInt32] // 3 indices per triangle
     var usdzURL: URL?
     var photoURLs: [URL]
+    var rawPointPositions: [SIMD3<Float>] = []
+    var rawPointColors: [UInt8] = []
 }

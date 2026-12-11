@@ -119,6 +119,10 @@ final class ScanStorageManager: ObservableObject {
         folderURL(for: scanID).appendingPathComponent("scan.ply")
     }
 
+    func rawPointsPLYURL(for scanID: UUID) -> URL {
+        folderURL(for: scanID).appendingPathComponent("raw_points.ply")
+    }
+
     func usdzURL(for scanID: UUID) -> URL {
         folderURL(for: scanID).appendingPathComponent("scan.usdz")
     }
@@ -169,6 +173,8 @@ final class ScanStorageManager: ObservableObject {
         imageCount: Int = 0,
         thumbnail: UIImage?,
         usdzSourceURL: URL? = nil,
+        rawPositions: [SIMD3<Float>] = [],
+        rawColors: [UInt8] = [],
         completion: ((ScanRecord?) -> Void)? = nil
     ) {
         let scanID = UUID()
@@ -211,6 +217,22 @@ final class ScanStorageManager: ObservableObject {
                 }
             }
 
+            var hasRawPoints = false
+            if !rawPositions.isEmpty {
+                let rawData = Self.encodeBinaryPLY(
+                    positions: rawPositions,
+                    colors: rawColors,
+                    normals: [],
+                    faces: []
+                )
+                do {
+                    try rawData.write(to: self.rawPointsPLYURL(for: scanID), options: .atomic)
+                    hasRawPoints = true
+                } catch {
+                    hasRawPoints = false
+                }
+            }
+
             let sizeBytes = self.directorySizeBytes(dir)
             let record = ScanRecord(
                 id: scanID,
@@ -223,7 +245,7 @@ final class ScanStorageManager: ObservableObject {
                 imageCount: imageCount > 0 ? imageCount : max(1, positions.count / 1800),
                 fileSizeBytes: sizeBytes,
                 isFavorite: false,
-                hasPointCloud: hasPLY && faces.isEmpty,
+                hasPointCloud: (hasPLY && faces.isEmpty) || hasRawPoints,
                 hasMesh: hasPLY && !faces.isEmpty,
                 hasUSDZ: hasUSDZ,
                 hasPhotos: false
@@ -314,6 +336,12 @@ final class ScanStorageManager: ObservableObject {
            var parsed = Self.decodeBinaryPLY(data) {
             parsed.usdzURL = fileManager.fileExists(atPath: usdz.path) ? usdz : nil
             parsed.photoURLs = photoURLs
+            let rawPLY = rawPointsPLYURL(for: record.id)
+            if let rawData = try? Data(contentsOf: rawPLY),
+               let rawParsed = Self.decodeBinaryPLY(rawData) {
+                parsed.rawPointPositions = rawParsed.positions
+                parsed.rawPointColors = rawParsed.colors
+            }
             return parsed
         }
 

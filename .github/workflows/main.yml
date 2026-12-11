@@ -44,6 +44,7 @@ jobs:
                 -framework UIKit \
                 HueHeritageScannerApp.swift \
                 ScanModels.swift \
+                PointCloudMesher.swift \
                 ScanStorageManager.swift \
                 ScanExporter.swift \
                 ARScannerManager.swift \
