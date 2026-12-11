@@ -61,6 +61,8 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     private let depthTimeLock = NSLock()
     private var lastDepthSendTime: TimeInterval = 0
     private var depthFrameSeq: UInt32 = 0
+    private var lastPoseTransform: simd_float4x4? = nil
+    private var lastPoseTime: TimeInterval = 0
 
     // Kênh truyền TCP nhị phân HUE1 trên cổng 18080
     private let tcpClient = TCPStreamClient()
@@ -377,9 +379,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
               let sceneDepth = frame.sceneDepth else {
             return
         }
-        if isArtifactMode {
-            guard case .normal = frame.camera.trackingState else { return }
-        }
+        guard case .normal = frame.camera.trackingState else { return }
 
         let now = Date().timeIntervalSince1970
         var shouldCapture = false
@@ -387,10 +387,39 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         depthTimeLock.lock()
         let minInterval: TimeInterval = isArtifactMode ? 0.08 : ((scanMode == .pointCloud || scanMode == .livestreamPC) ? 0.10 : 0.14)
         if now - lastDepthSendTime >= minInterval {
-            lastDepthSendTime = now
-            depthFrameSeq &+= 1
-            seq = depthFrameSeq
-            shouldCapture = true
+            // Motion Guard: bỏ qua frame nếu xoay hoặc dịch chuyển quá nhanh gây nhòe/trôi VIO
+            let curTf = frame.camera.transform
+            var motionOK = true
+            if let prevTf = lastPoseTransform, (now - lastPoseTime) > 0.01, (now - lastPoseTime) < 1.0 {
+                let dt = Float(now - lastPoseTime)
+                let p0 = SIMD3<Float>(prevTf.columns.3.x, prevTf.columns.3.y, prevTf.columns.3.z)
+                let p1 = SIMD3<Float>(curTf.columns.3.x, curTf.columns.3.y, curTf.columns.3.z)
+                let linSpeed = simd_distance(p0, p1) / dt
+                let traceR = simd_dot(
+                    SIMD3<Float>(prevTf.columns.0.x, prevTf.columns.0.y, prevTf.columns.0.z),
+                    SIMD3<Float>(curTf.columns.0.x, curTf.columns.0.y, curTf.columns.0.z)
+                ) + simd_dot(
+                    SIMD3<Float>(prevTf.columns.1.x, prevTf.columns.1.y, prevTf.columns.1.z),
+                    SIMD3<Float>(curTf.columns.1.x, curTf.columns.1.y, curTf.columns.1.z)
+                ) + simd_dot(
+                    SIMD3<Float>(prevTf.columns.2.x, prevTf.columns.2.y, prevTf.columns.2.z),
+                    SIMD3<Float>(curTf.columns.2.x, curTf.columns.2.y, curTf.columns.2.z)
+                )
+                let cosAngle = max(-1.0, min(1.0, (traceR - 1.0) * 0.5))
+                let angSpeed = acos(cosAngle) / dt
+                if linSpeed > 1.5 || angSpeed > 1.8 {
+                    motionOK = false
+                }
+            }
+            lastPoseTransform = curTf
+            lastPoseTime = now
+
+            if motionOK {
+                lastDepthSendTime = now
+                depthFrameSeq &+= 1
+                seq = depthFrameSeq
+                shouldCapture = true
+            }
         }
         depthTimeLock.unlock()
         guard shouldCapture else { return }
@@ -446,9 +475,11 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         let maxRange: Float = isArtifactMode
             ? max(0.25, min(1.5, scanConfig.artifactMaxRangeMeters))
             : max(0.5, min(5.0, scanConfig.maxRangeMeters))
-        let flyingThreshold: Float = isArtifactMode ? 0.025 : 0.12
+        let flyingThreshold: Float = isArtifactMode ? 0.025 : 0.045
         let scaleX = Float(cW) / Float(dW)
         let scaleY = Float(cH) / Float(dH)
+        let grazingFactorX = 3.2 * scaleX / fx
+        let grazingFactorY = 3.2 * scaleY / fy
         let estCount = ((dW + step - 1) / step) * ((dH + step - 1) / step)
 
         let dxStart = isArtifactMode ? Int(Float(dW) * 0.10) : 0
@@ -481,17 +512,19 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                     }
                     let d = depthFloats[dx]
                     if d.isFinite && d > minRange && d <= maxRange {
-                        // Lọc điểm nhiễu biên (flying pixel) khi độ sâu nhảy vọt
+                        // Lọc điểm nhiễu biên (flying pixel) + góc bắn tia quá xiên (< 18 độ) theo cả 2 trục X/Y
+                        let maxSlopeX = min(flyingThreshold, max(0.012, d * grazingFactorX))
+                        let maxSlopeY = min(flyingThreshold, max(0.012, d * grazingFactorY))
                         if dx + 1 < dW {
                             let dNextX = depthFloats[dx + 1]
-                            if dNextX.isFinite && abs(d - dNextX) > flyingThreshold {
+                            if dNextX.isFinite && abs(d - dNextX) > maxSlopeX {
                                 dx += step
                                 continue
                             }
                         }
-                        if isArtifactMode, let nextRow = depthNextRowFloats {
+                        if let nextRow = depthNextRowFloats {
                             let dNextY = nextRow[dx]
-                            if dNextY.isFinite && abs(d - dNextY) > flyingThreshold {
+                            if dNextY.isFinite && abs(d - dNextY) > maxSlopeY {
                                 dx += step
                                 continue
                             }
