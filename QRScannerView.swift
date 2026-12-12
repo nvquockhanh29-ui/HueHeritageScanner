@@ -276,6 +276,24 @@ final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputOb
             }
             return
         }
+
+        // Mở lại Continuous AutoFocus & Near Range vì ARKit có thể vừa khóa focus ở vô cực
+        do {
+            try videoDevice.lockForConfiguration()
+            if videoDevice.isFocusModeSupported(.continuousAutoFocus) {
+                videoDevice.focusMode = .continuousAutoFocus
+            }
+            if videoDevice.isAutoFocusRangeRestrictionSupported {
+                videoDevice.autoFocusRangeRestriction = .near
+            }
+            if videoDevice.isExposureModeSupported(.continuousAutoExposure) {
+                videoDevice.exposureMode = .continuousAutoExposure
+            }
+            videoDevice.unlockForConfiguration()
+        } catch {
+            // Bỏ qua nếu thiết bị đang chuyển trạng thái phần cứng
+        }
+
         captureSession.addInput(videoInput)
 
         let metadataOutput = AVCaptureMetadataOutput()
