@@ -338,6 +338,23 @@ struct ContentView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 52)
 
+                if let warning = scanner.trackingWarning {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(.yellow)
+                        Text(warning)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.white)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(Color.red.opacity(0.85))
+                    .cornerRadius(12)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                }
+
                 // Quick Tune Panel (Confidence, Resolution, Range, Stream PC)
                 if showQuickTunePanel {
                     quickTuneOverlay

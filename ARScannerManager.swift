@@ -33,6 +33,13 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     @Published var connectionStatusMsg = "Chưa kết nối"
     @Published var autoSyncEnabled = true
     @Published var statusMessage: String? = nil
+    @Published var trackingWarning: String? = nil
+    @Published var isRelocalizing: Bool = false
+
+    private var savedWorldMap: ARWorldMap? = nil
+    private var lastWorldMapSaveTime: TimeInterval = 0
+    private var normalTrackingRecoveredAt: TimeInterval = 0
+    private var wasTrackingDegraded: Bool = false
 
     var arView: ARSCNView?
 
@@ -175,8 +182,12 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
             configuration.frameSemantics.insert(.sceneDepth)
         }
+        configuration.isAutoFocusEnabled = false
         configuration.environmentTexturing = .automatic
         configuration.planeDetection = [.horizontal, .vertical]
+        if let worldMap = savedWorldMap {
+            configuration.initialWorldMap = worldMap
+        }
         return configuration
     }
 
@@ -257,6 +268,15 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
 
         // Gửi thông điệp xóa phiên hiển thị trên phần mềm máy tính
         notifyLaptopReset()
+
+        savedWorldMap = nil
+        lastWorldMapSaveTime = 0
+        wasTrackingDegraded = false
+        normalTrackingRecoveredAt = 0
+        DispatchQueue.main.async {
+            self.trackingWarning = nil
+            self.isRelocalizing = false
+        }
 
         guard let configuration = makeTrackingConfiguration() else {
             DispatchQueue.main.async {
@@ -382,6 +402,33 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         guard case .normal = frame.camera.trackingState else { return }
 
         let now = Date().timeIntervalSince1970
+
+        // Sau khi mất định vị (.limited), chờ ổn định .normal >= 0.5s mới cho chụp tiếp để tránh nhảy tường
+        if wasTrackingDegraded {
+            if normalTrackingRecoveredAt <= 0 {
+                normalTrackingRecoveredAt = now
+                return
+            }
+            if now - normalTrackingRecoveredAt < 0.5 {
+                return
+            }
+            wasTrackingDegraded = false
+            normalTrackingRecoveredAt = 0
+            DispatchQueue.main.async {
+                self.isRelocalizing = false
+                self.trackingWarning = nil
+            }
+        }
+
+        // Tự động lưu ARWorldMap khi không gian đã được ánh xạ tốt (.mapped) mỗi 12 giây
+        if isRecording, frame.worldMappingStatus == .mapped, (now - lastWorldMapSaveTime) >= 12.0 {
+            lastWorldMapSaveTime = now
+            session.getCurrentWorldMap { [weak self] worldMap, _ in
+                if let map = worldMap {
+                    self?.savedWorldMap = map
+                }
+            }
+        }
         var shouldCapture = false
         var seq: UInt32 = 0
         depthTimeLock.lock()
@@ -676,6 +723,53 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
 
     func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
         // Bảo tồn toàn bộ các phần di tích đã quét trong bộ nhớ khi ARKit phân trang vùng đệm
+    }
+
+    func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {
+        let now = Date().timeIntervalSince1970
+        switch camera.trackingState {
+        case .normal:
+            if wasTrackingDegraded {
+                normalTrackingRecoveredAt = now
+            } else {
+                DispatchQueue.main.async {
+                    self.isRelocalizing = false
+                    self.trackingWarning = nil
+                }
+            }
+        case .limited(let reason):
+            let justDegraded = !wasTrackingDegraded
+            wasTrackingDegraded = true
+            normalTrackingRecoveredAt = 0
+            let msg: String
+            switch reason {
+            case .relocalizing:
+                msg = "Đang định vị lại - Hãy quay camera về góc/vật thể đã quét"
+            case .insufficientFeatures:
+                msg = "Tường trơn thiếu chi tiết - Quay nhẹ về góc tường hoặc đồ vật"
+            case .excessiveMotion:
+                msg = "Di chuyển quá nhanh - Giữ máy chậm lại"
+            case .initializing:
+                msg = "Đang khởi tạo định vị không gian..."
+            @unknown default:
+                msg = "Định vị đang yếu - Di chuyển chậm và quay về vùng đã quét"
+            }
+            DispatchQueue.main.async {
+                self.isRelocalizing = true
+                self.trackingWarning = msg
+                if justDegraded && self.isRecording {
+                    let generator = UINotificationFeedbackGenerator()
+                    generator.notificationOccurred(.warning)
+                }
+            }
+        case .notAvailable:
+            wasTrackingDegraded = true
+            normalTrackingRecoveredAt = 0
+            DispatchQueue.main.async {
+                self.isRelocalizing = true
+                self.trackingWarning = "Camera/LiDAR tạm mất định vị"
+            }
+        }
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
