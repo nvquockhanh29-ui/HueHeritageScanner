@@ -40,6 +40,8 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     private var lastWorldMapSaveTime: TimeInterval = 0
     private var normalTrackingRecoveredAt: TimeInterval = 0
     private var wasTrackingDegraded: Bool = false
+    private var spatialAnchorPositions: [SIMD3<Float>] = []
+    private let maxSpatialAnchors = 60
 
     var arView: ARSCNView?
 
@@ -137,6 +139,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                 return nil
             }
             let configuration = ARWorldTrackingConfiguration()
+            configuration.worldAlignment = .gravity
             if let bestFormat = ARWorldTrackingConfiguration.supportedVideoFormats.max(by: {
                 let areaA = $0.imageResolution.width * $0.imageResolution.height
                 let areaB = $1.imageResolution.width * $1.imageResolution.height
@@ -168,6 +171,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         }
 
         let configuration = ARWorldTrackingConfiguration()
+        configuration.worldAlignment = .gravity
         // Chọn format cảm biến 4:3 rộng nhất mà ARKit hỗ trợ (ưu tiên UltraWide nếu thiết bị cho phép cùng LiDAR)
         if let widestFormat = ARWorldTrackingConfiguration.supportedVideoFormats.max(by: { a, b in
             let uwA = (a.captureDeviceType == .builtInUltraWideCamera) ? 1 : 0
@@ -285,6 +289,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         lastWorldMapSaveTime = 0
         wasTrackingDegraded = false
         normalTrackingRecoveredAt = 0
+        spatialAnchorPositions.removeAll()
         DispatchQueue.main.async {
             self.trackingWarning = nil
             self.isRelocalizing = false
@@ -432,8 +437,8 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
             }
         }
 
-        // Tự động lưu ARWorldMap khi không gian đã được ánh xạ tốt (.mapped) mỗi 12 giây
-        if isRecording, frame.worldMappingStatus == .mapped, (now - lastWorldMapSaveTime) >= 12.0 {
+        // Tự động lưu ARWorldMap khi không gian đã được ánh xạ tốt (.mapped) mỗi 6 giây
+        if isRecording, frame.worldMappingStatus == .mapped, (now - lastWorldMapSaveTime) >= 6.0 {
             lastWorldMapSaveTime = now
             session.getCurrentWorldMap { [weak self] worldMap, _ in
                 if let map = worldMap {
@@ -441,19 +446,39 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                 }
             }
         }
+
+        // Thả mốc neo không gian (Spatial Anchor Grid) mỗi 1.5m để khóa chặt vòng lặp tọa độ ARKit
+        if isRecording,
+           (frame.worldMappingStatus == .mapped || frame.worldMappingStatus == .extending),
+           spatialAnchorPositions.count < maxSpatialAnchors {
+            let camPos = SIMD3<Float>(
+                frame.camera.transform.columns.3.x,
+                frame.camera.transform.columns.3.y,
+                frame.camera.transform.columns.3.z
+            )
+            let farEnough = spatialAnchorPositions.allSatisfy { simd_distance($0, camPos) >= 1.5 }
+            if farEnough {
+                spatialAnchorPositions.append(camPos)
+                let anchor = ARAnchor(name: "HueRef_\(spatialAnchorPositions.count)", transform: frame.camera.transform)
+                session.add(anchor: anchor)
+            }
+        }
+
         var shouldCapture = false
         var seq: UInt32 = 0
+        var poseJumped = false
         depthTimeLock.lock()
         let minInterval: TimeInterval = isArtifactMode ? 0.08 : ((scanMode == .pointCloud || scanMode == .livestreamPC) ? 0.10 : 0.14)
         if now - lastDepthSendTime >= minInterval {
-            // Motion Guard: bỏ qua frame nếu xoay hoặc dịch chuyển quá nhanh gây nhòe/trôi VIO
+            // Motion & Pose-Jump Guard: bỏ qua frame nếu xoay/di chuyển nhanh hoặc phát hiện nhảy tọa độ VIO
             let curTf = frame.camera.transform
             var motionOK = true
             if let prevTf = lastPoseTransform, (now - lastPoseTime) > 0.01, (now - lastPoseTime) < 1.0 {
                 let dt = Float(now - lastPoseTime)
                 let p0 = SIMD3<Float>(prevTf.columns.3.x, prevTf.columns.3.y, prevTf.columns.3.z)
                 let p1 = SIMD3<Float>(curTf.columns.3.x, curTf.columns.3.y, curTf.columns.3.z)
-                let linSpeed = simd_distance(p0, p1) / dt
+                let stepDist = simd_distance(p0, p1)
+                let linSpeed = stepDist / dt
                 let traceR = simd_dot(
                     SIMD3<Float>(prevTf.columns.0.x, prevTf.columns.0.y, prevTf.columns.0.z),
                     SIMD3<Float>(curTf.columns.0.x, curTf.columns.0.y, curTf.columns.0.z)
@@ -466,7 +491,10 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                 )
                 let cosAngle = max(-1.0, min(1.0, (traceR - 1.0) * 0.5))
                 let angSpeed = acos(cosAngle) / dt
-                if linSpeed > 1.5 || angSpeed > 1.8 {
+                if dt < 0.22 && stepDist > 0.14 {
+                    motionOK = false
+                    poseJumped = true
+                } else if linSpeed > 1.35 || angSpeed > 1.5 {
                     motionOK = false
                 }
             }
@@ -481,6 +509,14 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
             }
         }
         depthTimeLock.unlock()
+        if poseJumped {
+            wasTrackingDegraded = true
+            normalTrackingRecoveredAt = now
+            DispatchQueue.main.async {
+                self.isRelocalizing = true
+                self.trackingWarning = "Phát hiện nhảy tọa độ - Giữ máy ổn định 0.5s"
+            }
+        }
         guard shouldCapture else { return }
 
         let intrinsics = frame.camera.intrinsics
