@@ -604,7 +604,7 @@ struct ContentView: View {
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundColor(.white.opacity(0.9))
                         .frame(width: 68, alignment: .leading)
-                    Slider(value: $scanner.scanConfig.maxRangeMeters, in: 0.5...5.0, step: 0.5)
+                    Slider(value: $scanner.scanConfig.maxRangeMeters, in: 0.5...6.5, step: 0.5)
                         .accentColor(.cyan)
                 }
             }
@@ -736,7 +736,7 @@ struct ScannerSettingsSheet: View {
                     }
                     VStack(alignment: .leading) {
                         Text("Max Range: \(String(format: "%.1f m", scanner.scanConfig.maxRangeMeters))")
-                        Slider(value: $scanner.scanConfig.maxRangeMeters, in: 0.5...5.0, step: 0.5)
+                        Slider(value: $scanner.scanConfig.maxRangeMeters, in: 0.5...6.5, step: 0.5)
                     }
                     Toggle("Làm mượt lưới (Smoothing)", isOn: $scanner.scanConfig.enableSmoothing)
                 }

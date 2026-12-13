@@ -28,9 +28,16 @@ final class PhotoCaptureController: NSObject, ObservableObject, AVCapturePhotoCa
         session.beginConfiguration()
         session.sessionPreset = .photo
 
-        let device = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
+        let device = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back)
+            ?? AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
             ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
         currentDevice = device
+
+        if let dev = device {
+            try? dev.lockForConfiguration()
+            dev.videoZoomFactor = dev.minAvailableVideoZoomFactor
+            dev.unlockForConfiguration()
+        }
 
         if let dev = device, let input = try? AVCaptureDeviceInput(device: dev), session.canAddInput(input) {
             session.addInput(input)

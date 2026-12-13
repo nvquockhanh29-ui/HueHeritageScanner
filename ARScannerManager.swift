@@ -168,6 +168,18 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         }
 
         let configuration = ARWorldTrackingConfiguration()
+        // Chọn format cảm biến 4:3 rộng nhất mà ARKit hỗ trợ (ưu tiên UltraWide nếu thiết bị cho phép cùng LiDAR)
+        if let widestFormat = ARWorldTrackingConfiguration.supportedVideoFormats.max(by: { a, b in
+            let uwA = (a.captureDeviceType == .builtInUltraWideCamera) ? 1 : 0
+            let uwB = (b.captureDeviceType == .builtInUltraWideCamera) ? 1 : 0
+            if uwA != uwB { return uwA < uwB }
+            let areaA = a.imageResolution.width * a.imageResolution.height
+            let areaB = b.imageResolution.width * b.imageResolution.height
+            if areaA != areaB { return areaA < areaB }
+            return a.framesPerSecond < b.framesPerSecond
+        }) {
+            configuration.videoFormat = widestFormat
+        }
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
             configuration.sceneReconstruction = .meshWithClassification
         } else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
@@ -379,7 +391,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                         anchor.transform.columns.3.y,
                         anchor.transform.columns.3.z
                     )
-                    if simd_distance(camPos, anchorPos) < 5.0 {
+                    if simd_distance(camPos, anchorPos) < 6.5 {
                         let oldColors = self.anchorColors[id]
                         let colors = self.sampleCameraColors(for: anchor, frame: frame, existingColors: oldColors)
                         if !colors.isEmpty {
@@ -521,7 +533,7 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         let minRange: Float = isArtifactMode ? 0.12 : 0.15
         let maxRange: Float = isArtifactMode
             ? max(0.25, min(1.5, scanConfig.artifactMaxRangeMeters))
-            : max(0.5, min(5.0, scanConfig.maxRangeMeters))
+            : max(0.5, min(6.5, scanConfig.maxRangeMeters))
         let flyingThreshold: Float = isArtifactMode ? 0.025 : 0.045
         let scaleX = Float(cW) / Float(dW)
         let scaleY = Float(cH) / Float(dH)
