@@ -116,7 +116,7 @@ enum ScanResolution: Int, CaseIterable, Codable, Identifiable {
 }
 
 struct ScanConfig: Codable, Equatable {
-    var confidence: ScanConfidence = .medium
+    var confidence: ScanConfidence = .high
     var resolution: ScanResolution = .high
     var maxRangeMeters: Float = 5.5
     var artifactMaxRangeMeters: Float = 0.65

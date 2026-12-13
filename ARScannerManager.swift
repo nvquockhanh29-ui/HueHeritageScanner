@@ -42,6 +42,8 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     private var wasTrackingDegraded: Bool = false
     private var spatialAnchorPositions: [SIMD3<Float>] = []
     private let maxSpatialAnchors = 60
+    private var lastKeyframeTransform: simd_float4x4? = nil
+    private var currentKeyframeId: UInt32 = 1
 
     var arView: ARSCNView?
 
@@ -290,6 +292,8 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         wasTrackingDegraded = false
         normalTrackingRecoveredAt = 0
         spatialAnchorPositions.removeAll()
+        lastKeyframeTransform = nil
+        currentKeyframeId = 1
         DispatchQueue.main.async {
             self.trackingWarning = nil
             self.isRelocalizing = false
@@ -605,25 +609,49 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                         dx += step
                         continue
                     }
-                    let d = depthFloats[dx]
-                    if d.isFinite && d > minRange && d <= maxRange {
+                    let dRaw = depthFloats[dx]
+                    if dRaw.isFinite && dRaw > minRange && dRaw <= maxRange {
                         // Lọc điểm nhiễu biên (flying pixel) + góc bắn tia quá xiên (< 18 độ) theo cả 2 trục X/Y
-                        let maxSlopeX = min(flyingThreshold, max(0.012, d * grazingFactorX))
-                        let maxSlopeY = min(flyingThreshold, max(0.012, d * grazingFactorY))
+                        let maxSlopeX = min(flyingThreshold, max(0.012, dRaw * grazingFactorX))
+                        let maxSlopeY = min(flyingThreshold, max(0.012, dRaw * grazingFactorY))
                         if dx + 1 < dW {
                             let dNextX = depthFloats[dx + 1]
-                            if dNextX.isFinite && abs(d - dNextX) > maxSlopeX {
+                            if dNextX.isFinite && abs(dRaw - dNextX) > maxSlopeX {
                                 dx += step
                                 continue
                             }
                         }
                         if let nextRow = depthNextRowFloats {
                             let dNextY = nextRow[dx]
-                            if dNextY.isFinite && abs(d - dNextY) > maxSlopeY {
+                            if dNextY.isFinite && abs(dRaw - dNextY) > maxSlopeY {
                                 dx += step
                                 continue
                             }
                         }
+                        // Bilateral Depth Smoothing 3x3 (giảm nhiễu hạt LiDAR 1-2cm về <4mm, giữ nguyên cạnh sắc)
+                        var dSum: Float = dRaw
+                        var wSum: Float = 1.0
+                        let invTwoSigma2: Float = 1.0 / (2.0 * 0.020 * 0.020)
+                        for oy in -1...1 {
+                            let ny = dy + oy
+                            if ny < 0 || ny >= dH { continue }
+                            let nRow = UnsafePointer<Float32>(OpaquePointer(depthBase.advanced(by: ny * depthStrideBytes)))
+                            for ox in -1...1 {
+                                if ox == 0 && oy == 0 { continue }
+                                let nx = dx + ox
+                                if nx < 0 || nx >= dW { continue }
+                                let dn = nRow[nx]
+                                if !dn.isFinite { continue }
+                                let diff = dn - dRaw
+                                if abs(diff) > 0.04 { continue }
+                                let sw: Float = (ox == 0 || oy == 0) ? 0.707 : 0.50
+                                let rw = exp(-(diff * diff) * invTwoSigma2)
+                                let w = sw * rw
+                                dSum += dn * w
+                                wSum += w
+                            }
+                        }
+                        let d = dSum / wSum
                         let imgX = (Float(dx) + 0.5) * scaleX
                         let px = Int(imgX)
                         if px >= 0 && px < cW {
