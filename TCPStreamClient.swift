@@ -672,6 +672,45 @@ final class TCPStreamClient {
         return data
     }
 
+    /// Đóng gói đám mây điểm LiDAR gắn vào hệ tọa độ cục bộ của ARAnchor (packet_type=5).
+    /// Khi ARKit tự khép vòng / hiệu chỉnh trôi, PC tự động dịch toàn bộ điểm cũ theo anchorTransform mới.
+    static func encodeHUE1AnchoredPoints(
+        anchorID: UUID,
+        anchorTransform: simd_float4x4,
+        localPoints: [Float32],
+        colors: [UInt8]
+    ) -> Data? {
+        let nPoints = localPoints.count / 3
+        guard nPoints > 0, colors.count >= nPoints * 3 else { return nil }
+
+        var data = Data(capacity: 96 + (nPoints * 15))
+        appendHeader(packetType: 5, nVerts: nPoints, nFaces: 0, to: &data)
+
+        // Sub-header 80 byte: 16B UUID + 64B column-major Float32 anchor transform
+        var uuidBytes = anchorID.uuid
+        withUnsafeBytes(of: &uuidBytes) { data.append(contentsOf: $0) }
+        appendMatrix4x4LE(anchorTransform, to: &data)
+
+        for i in 0..<(nPoints * 3) {
+            appendFloat32LE(localPoints[i], to: &data)
+        }
+        data.append(contentsOf: colors[0..<(nPoints * 3)])
+        return data
+    }
+
+    /// Gửi cập nhật ma trận transform mới của các ARAnchor khi ARKit tự khép vòng (packet_type=6).
+    static func encodeHUE1AnchorPoseUpdate(_ updates: [(UUID, simd_float4x4)]) -> Data? {
+        guard !updates.isEmpty else { return nil }
+        var data = Data(capacity: 16 + updates.count * 80)
+        appendHeader(packetType: 6, nVerts: updates.count, nFaces: 0, to: &data)
+        for (aid, tf) in updates {
+            var uuidBytes = aid.uuid
+            withUnsafeBytes(of: &uuidBytes) { data.append(contentsOf: $0) }
+            appendMatrix4x4LE(tf, to: &data)
+        }
+        return data
+    }
+
     // MARK: - Binary Serialization Helpers
 
     private static func appendHeader(packetType: UInt16, nVerts: Int, nFaces: Int, to data: inout Data) {

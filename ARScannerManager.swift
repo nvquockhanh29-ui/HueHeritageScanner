@@ -74,6 +74,9 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     private var depthFrameSeq: UInt32 = 0
     private var lastPoseTransform: simd_float4x4? = nil
     private var lastPoseTime: TimeInterval = 0
+    private let anchorMapLock = NSLock()
+    private var spatialAnchors: [UUID: ARAnchor] = [:]
+    private var lastSentAnchorTransforms: [UUID: simd_float4x4] = [:]
 
     // Kênh truyền TCP nhị phân HUE1 trên cổng 18080
     private let tcpClient = TCPStreamClient()
@@ -292,6 +295,10 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
         wasTrackingDegraded = false
         normalTrackingRecoveredAt = 0
         spatialAnchorPositions.removeAll()
+        anchorMapLock.lock()
+        spatialAnchors.removeAll()
+        lastSentAnchorTransforms.removeAll()
+        anchorMapLock.unlock()
         lastKeyframeTransform = nil
         currentKeyframeId = 1
         DispatchQueue.main.async {
@@ -340,7 +347,77 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
     }
 
     func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
+        syncUpdatedSpatialAnchors(anchors)
         processMeshAnchors(anchors, in: session)
+    }
+
+    /// Khi ARKit tự động khép vòng / hiệu chỉnh trôi nội bộ (Relocalization), đồng bộ ngay
+    /// ma trận transform mới của các mốc HueRef_* sang PC để toàn bộ đám mây điểm cũ dịch khớp theo.
+    private func syncUpdatedSpatialAnchors(_ anchors: [ARAnchor]) {
+        guard isLiveStreaming && isConnectedToLaptop else { return }
+        var moved: [(UUID, simd_float4x4)] = []
+        anchorMapLock.lock()
+        for anchor in anchors {
+            guard spatialAnchors[anchor.identifier] != nil else { continue }
+            spatialAnchors[anchor.identifier] = anchor
+            let newTf = anchor.transform
+            if let oldTf = lastSentAnchorTransforms[anchor.identifier] {
+                let p0 = SIMD3<Float>(oldTf.columns.3.x, oldTf.columns.3.y, oldTf.columns.3.z)
+                let p1 = SIMD3<Float>(newTf.columns.3.x, newTf.columns.3.y, newTf.columns.3.z)
+                let dist = simd_distance(p0, p1)
+                let traceR = simd_dot(
+                    SIMD3<Float>(oldTf.columns.0.x, oldTf.columns.0.y, oldTf.columns.0.z),
+                    SIMD3<Float>(newTf.columns.0.x, newTf.columns.0.y, newTf.columns.0.z)
+                ) + simd_dot(
+                    SIMD3<Float>(oldTf.columns.1.x, oldTf.columns.1.y, oldTf.columns.1.z),
+                    SIMD3<Float>(newTf.columns.1.x, newTf.columns.1.y, newTf.columns.1.z)
+                ) + simd_dot(
+                    SIMD3<Float>(oldTf.columns.2.x, oldTf.columns.2.y, oldTf.columns.2.z),
+                    SIMD3<Float>(newTf.columns.2.x, newTf.columns.2.y, newTf.columns.2.z)
+                )
+                if dist > 0.003 || traceR < 2.9999 {
+                    lastSentAnchorTransforms[anchor.identifier] = newTf
+                    moved.append((anchor.identifier, newTf))
+                }
+            } else {
+                lastSentAnchorTransforms[anchor.identifier] = newTf
+                moved.append((anchor.identifier, newTf))
+            }
+        }
+        anchorMapLock.unlock()
+
+        if !moved.isEmpty, let pkt = TCPStreamClient.encodeHUE1AnchorPoseUpdate(moved) {
+            tcpClient.enqueueChunk(key: "anchor_poses", data: pkt)
+        }
+    }
+
+    /// Tìm mốc ARAnchor gần nhất trong bán kính 1.5m (hoặc tạo mới) để neo cụm điểm LiDAR cục bộ.
+    private func nearestOrCreateSpatialAnchor(for cameraTransform: simd_float4x4, in session: ARSession) -> ARAnchor {
+        let camPos = SIMD3<Float>(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
+        anchorMapLock.lock()
+        var bestAnchor: ARAnchor? = nil
+        var bestDist: Float = 1.5
+        for (_, anc) in spatialAnchors {
+            let ap = SIMD3<Float>(anc.transform.columns.3.x, anc.transform.columns.3.y, anc.transform.columns.3.z)
+            let d = simd_distance(ap, camPos)
+            if d < bestDist {
+                bestDist = d
+                bestAnchor = anc
+            }
+        }
+        if let found = bestAnchor {
+            anchorMapLock.unlock()
+            return found
+        }
+        let idx = spatialAnchors.count + 1
+        let newAnc = ARAnchor(name: "HueRef_\(idx)", transform: cameraTransform)
+        spatialAnchors[newAnc.identifier] = newAnc
+        lastSentAnchorTransforms[newAnc.identifier] = newAnc.transform
+        anchorMapLock.unlock()
+
+        spatialAnchorPositions.append(camPos)
+        session.add(anchor: newAnc)
+        return newAnc
     }
 
     private func processMeshAnchors(_ anchors: [ARAnchor], in session: ARSession) {
@@ -441,8 +518,8 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
             }
         }
 
-        // Tự động lưu ARWorldMap khi không gian đã được ánh xạ tốt (.mapped) mỗi 6 giây
-        if isRecording, frame.worldMappingStatus == .mapped, (now - lastWorldMapSaveTime) >= 6.0 {
+        // Tự động lưu ARWorldMap mỗi 25 giây khi không gian đã ánh xạ tốt (.mapped) để không gây khựng VIO
+        if isRecording, frame.worldMappingStatus == .mapped, (now - lastWorldMapSaveTime) >= 25.0 {
             lastWorldMapSaveTime = now
             session.getCurrentWorldMap { [weak self] worldMap, _ in
                 if let map = worldMap {
@@ -785,15 +862,31 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
             }
         }
 
-        // 2. Truyền trực tiếp sang PC (Livestream Scan 3D)
-        if isLiveStreaming && isConnectedToLaptop,
-           let packet = TCPStreamClient.encodeHUE1SensorPoints(
-               frameSeq: seq,
-               cameraTransform: frame.camera.transform,
-               localPoints: localPoints,
-               colors: colors
-           ) {
-            tcpClient.enqueueChunk(key: "depth_latest", data: packet)
+        // 2. Truyền trực tiếp sang PC theo cơ chế Anchor-Attached Point Cloud (packet_type=5):
+        // Gắn điểm LiDAR vào hệ tọa độ cục bộ của ARAnchor gần nhất để khi ARKit khép vòng,
+        // toàn bộ điểm cũ trên PC tự động co kéo khớp khít theo anchor.transform mới!
+        if isLiveStreaming && isConnectedToLaptop {
+            let refAnchor = nearestOrCreateSpatialAnchor(for: frame.camera.transform, in: session)
+            let relTransform = simd_mul(simd_inverse(refAnchor.transform), frame.camera.transform)
+            let nPts = localPoints.count / 3
+            var anchorLocalPts = [Float32](repeating: 0, count: localPoints.count)
+            for i in 0..<nPts {
+                let lx = localPoints[i * 3]
+                let ly = localPoints[i * 3 + 1]
+                let lz = localPoints[i * 3 + 2]
+                let pA = simd_mul(relTransform, simd_float4(lx, ly, lz, 1.0))
+                anchorLocalPts[i * 3] = pA.x
+                anchorLocalPts[i * 3 + 1] = pA.y
+                anchorLocalPts[i * 3 + 2] = pA.z
+            }
+            if let packet = TCPStreamClient.encodeHUE1AnchoredPoints(
+                anchorID: refAnchor.identifier,
+                anchorTransform: refAnchor.transform,
+                localPoints: anchorLocalPts,
+                colors: colors
+            ) {
+                tcpClient.enqueueChunk(key: "depth_latest_\(refAnchor.identifier.uuidString)", data: packet)
+            }
         }
     }
 
