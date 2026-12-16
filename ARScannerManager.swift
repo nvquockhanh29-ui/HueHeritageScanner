@@ -572,10 +572,10 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                 )
                 let cosAngle = max(-1.0, min(1.0, (traceR - 1.0) * 0.5))
                 let angSpeed = acos(cosAngle) / dt
-                if dt < 0.22 && stepDist > 0.14 {
+                if dt < 0.22 && stepDist > 0.18 {
                     motionOK = false
                     poseJumped = true
-                } else if linSpeed > 1.35 || angSpeed > 1.5 {
+                } else if linSpeed > 1.85 || angSpeed > 2.5 {
                     motionOK = false
                 }
             }
@@ -885,7 +885,9 @@ class ARScannerManager: NSObject, ObservableObject, ARSessionDelegate, ARSCNView
                 localPoints: anchorLocalPts,
                 colors: colors
             ) {
-                tcpClient.enqueueChunk(key: "depth_latest_\(refAnchor.identifier.uuidString)", data: packet)
+                // Rotating 16-slot key prevents overwriting unsent swept frames of walls/shelves
+                // while still capping queue backlog under weak Wi-Fi!
+                tcpClient.enqueueChunk(key: "depth_latest_\(seq % 16)", data: packet)
             }
         }
     }
